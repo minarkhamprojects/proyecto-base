@@ -1,4 +1,12 @@
-# Prompt listo para pegar — sesión de mañana en el Mac Mini
+# [OBSOLETO — la implementación ya está hecha]
+
+> **Actualización nocturna:** los 3 guardrails ya fueron implementados y
+> probados (46 tests en verde). Ya NO necesitas este prompt de implementación.
+> Sigue **INSTALL.md** (aplicar patch + config + smoke test, ~10 min).
+> Este archivo se conserva solo como referencia por si el patch no aplicara
+> limpio en tu clon y quisieras que un agente local re-implemente desde el plan.
+
+# Prompt original (solo como plan B) — sesión en el Mac Mini
 
 Abrir Claude Code dentro de `~/.hermes/hermes-agent` y pegar esto
 (integra el patrón "Fable 5 planifica, subagentes Opus/Sonnet implementan"):

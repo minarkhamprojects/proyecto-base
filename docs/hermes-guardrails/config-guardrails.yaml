@@ -1,0 +1,52 @@
+# Bloque para añadir a ~/.hermes/config.yaml — Guardrails Hermes v0.16.0
+# (pegar al final; ajustar umbrales a gusto)
+
+# --- habilitar el plugin G1 ---
+plugins:
+  enabled:
+    - guardrails
+
+# --- G3: fallback de provider (usa ANTHROPIC_API_KEY ya presente en ~/.hermes/.env) ---
+fallback_providers:
+  - provider: "anthropic"
+    model: "claude-sonnet-4-5"   # verificar nombre disponible con /model
+
+# --- configuración de los 3 guardrails ---
+guardrails:
+  enabled: true                  # master switch
+
+  confirmation:                  # G1
+    enabled: true
+    timeout_seconds: 300         # sin respuesta en 5 min → NO se ejecuta
+    respect_yolo: false          # /yolo no salta este gate
+    non_interactive_action: deny # workers kanban/cron → bloqueo directo
+    allow_session_scope: false
+    protected_tools:
+      - name: "send_message"
+        exempt_args:
+          target: "telegram:8076241384"   # mensajes a Min pasan sin fricción
+      - name: "mcp_oauth_manager"
+      - name: "mcp_*gmail*send*"
+      - name: "mcp_*gmail*delete*"
+      - name: "mcp_*gmail*trash*"
+      - name: "mcp_*calendar*delete*"
+      - name: "mcp_*calendar*update*"
+      - name: "mcp_*event*cancel*"
+
+  budget:                        # G2
+    enabled: true
+    hourly_usd_alert: 1.0
+    hourly_usd_hard: 3.0
+    daily_usd_alert: 5.0
+    daily_usd_hard: 10.0
+    hourly_tokens_hard: 2000000
+    daily_tokens_hard: 10000000
+    notify_chat_id: "8076241384"
+
+  workers:                       # G2 anti-cascada (activo aunque budget.enabled=false)
+    max_spawn_default: 3
+    max_in_progress_default: 3
+    max_decompose_depth: 2
+
+  provider:                      # G3
+    model_healthcheck: true
