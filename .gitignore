@@ -25,3 +25,6 @@ build/
 # Respaldos / temporales
 *.bak
 *.bak*
+
+# Artefactos internos de Claude Code (worktrees de agentes)
+.claude/
