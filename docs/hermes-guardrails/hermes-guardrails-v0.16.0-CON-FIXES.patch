@@ -1,0 +1,3941 @@
+diff --git a/agent/chat_completion_helpers.py b/agent/chat_completion_helpers.py
+index 1ee1702b4..e888c05d9 100644
+--- a/agent/chat_completion_helpers.py
++++ b/agent/chat_completion_helpers.py
+@@ -1295,6 +1295,18 @@ def try_activate_fallback(agent, reason: "FailoverReason | None" = None) -> bool
+             "Fallback activated: %s → %s (%s)",
+             old_model, fb_model, fb_provider,
+         )
++        # G3: structured failover log (no secrets — only names and reason category)
++        _reason_name = reason.value if reason is not None and hasattr(reason, "value") else str(reason)
++        _session = getattr(agent, "session_id", None) or ""
++        logger.warning(
++            "provider_failover from=%s/%s to=%s/%s reason=%s session=%s",
++            getattr(agent, "_primary_runtime", {}).get("provider", "unknown"),
++            (agent._primary_runtime or {}).get("model", old_model),
++            fb_provider,
++            fb_model,
++            _reason_name,
++            _session,
++        )
+         return True
+     except Exception as e:
+         logger.error("Failed to activate fallback %s: %s", fb_model, e)
+diff --git a/gateway/kanban_watchers.py b/gateway/kanban_watchers.py
+index 328cbd7fb..790bd95fd 100644
+--- a/gateway/kanban_watchers.py
++++ b/gateway/kanban_watchers.py
+@@ -616,8 +616,32 @@ class GatewayKanbanWatchersMixin:
+             interval = 60.0
+         interval = max(interval, 1.0)  # sanity floor — tighter than this is a footgun
+ 
++        # Guardrail-2 conservative defaults: when the operator hasn't set a
++        # concurrency cap, fall back to guardrails.workers.*_default (3) so a
++        # runaway fan-out can never spawn unbounded workers. These limits
++        # apply even when the budget guardrail is disabled — they're what
++        # actually kill a cascade. Wrapped fail-open: any error leaves the
++        # original (unbounded) behaviour rather than breaking the dispatcher.
++        _gb_workers: dict = {}
++        try:
++            from hermes_cli import guardrails_budget as _gb_mod
++
++            _gb_workers = _gb_mod.get_workers_config(cfg)
++        except Exception as exc:
++            logger.debug("guardrails workers config unavailable (%s)", exc)
++            _gb_workers = {}
++
+         # Read max_spawn config to limit concurrent kanban tasks
+         max_spawn = kanban_cfg.get("max_spawn", None)
++        if max_spawn is None and _gb_workers.get("max_spawn_default") is not None:
++            try:
++                max_spawn = int(_gb_workers["max_spawn_default"])
++                logger.info(
++                    "kanban dispatcher: max_spawn not configured; applying "
++                    "guardrails default max_spawn=%d", max_spawn,
++                )
++            except (TypeError, ValueError):
++                max_spawn = None
+         if max_spawn is not None:
+             logger.info(f"kanban dispatcher: max_spawn={max_spawn}")
+ 
+@@ -645,6 +669,15 @@ class GatewayKanbanWatchersMixin:
+                     max_in_progress = None
+                 else:
+                     logger.info(f"kanban dispatcher: max_in_progress={max_in_progress}")
++        if max_in_progress is None and _gb_workers.get("max_in_progress_default") is not None:
++            try:
++                max_in_progress = int(_gb_workers["max_in_progress_default"])
++                logger.info(
++                    "kanban dispatcher: max_in_progress not configured; applying "
++                    "guardrails default max_in_progress=%d", max_in_progress,
++                )
++            except (TypeError, ValueError):
++                max_in_progress = None
+ 
+         raw_failure_limit = kanban_cfg.get("failure_limit", _kb.DEFAULT_FAILURE_LIMIT)
+         try:
+@@ -995,6 +1028,78 @@ class GatewayKanbanWatchersMixin:
+                         os.environ["HERMES_KANBAN_BOARD"] = prev_env
+             return successes
+ 
++        # Guardrail-2 budget notifier: deliver alert/cut messages to the
++        # operator's Telegram via the existing adapter pattern
++        # (adapter.send(chat_id, text)). evaluate_and_act runs in a worker
++        # thread, so we hop back onto this event loop with
++        # run_coroutine_threadsafe. When no Telegram adapter is wired the
++        # notifier is None and evaluate_and_act still pauses correctly,
++        # just without notifying.
++        def _make_budget_notify():
++            try:
++                from gateway.config import Platform as _Platform
++                from hermes_cli import guardrails_budget as _gb_mod
++            except Exception:
++                return None
++            budget_cfg = {}
++            try:
++                budget_cfg = _gb_mod.get_budget_config(cfg)
++            except Exception:
++                budget_cfg = {}
++            chat_id = budget_cfg.get("notify_chat_id")
++            if not chat_id:
++                return None
++            try:
++                tg_adapter = self.adapters.get(_Platform("telegram"))
++            except Exception:
++                tg_adapter = None
++            if tg_adapter is None:
++                return None
++            # Use the event loop captured in the async dispatcher context
++            # below. _make_budget_notify runs inside a worker thread (via
++            # asyncio.to_thread), where asyncio.get_event_loop() raises on
++            # Python 3.11 ("no current event loop in thread"). If for any
++            # reason the loop wasn't captured, return None so the notifier is
++            # absent and evaluate_and_act still evaluates + pauses correctly,
++            # just without notifying.
++            loop = _dispatcher_loop
++            if loop is None:
++                return None
++
++            def _notify(text: str) -> None:
++                try:
++                    fut = asyncio.run_coroutine_threadsafe(
++                        tg_adapter.send(str(chat_id), text), loop,
++                    )
++                    # Don't block the dispatcher thread on delivery; the
++                    # future runs to completion on the event loop on its own.
++                    del fut
++                except Exception as exc:
++                    logger.warning("guardrails budget: notify dispatch failed (%s)", exc)
++
++            return _notify
++
++        def _budget_tick() -> "Optional[object]":
++            """Evaluate budget + act (pause on hard cut). Runs in a thread.
++
++            Fail-open: any unexpected error returns None (treated as 'ok') so
++            a budget bug never stops the dispatcher. The pause flag itself
++            fails SAFE inside guardrails_budget.
++            """
++            try:
++                from hermes_cli import guardrails_budget as _gb_mod
++
++                return _gb_mod.evaluate_and_act(notify_fn=_make_budget_notify())
++            except Exception:
++                logger.exception("kanban dispatcher: budget evaluate_and_act failed")
++                return None
++
++        # Capture the running event loop here (async context) so the budget
++        # notifier — built inside a worker thread by _make_budget_notify — can
++        # hop back onto it via run_coroutine_threadsafe. Calling
++        # asyncio.get_event_loop() from that worker thread raises on Python
++        # 3.11 ("no current event loop in thread").
++        _dispatcher_loop = asyncio.get_running_loop()
+         logger.info(
+             "kanban dispatcher: embedded in gateway (interval=%.1fs)", interval
+         )
+@@ -1013,6 +1118,27 @@ class GatewayKanbanWatchersMixin:
+                 logger.exception("kanban dispatcher: zombie reaper failed")
+ 
+             try:
++                # Guardrail-2: evaluate the budget BEFORE decomposing or
++                # dispatching. On a hard cut, set the pause flag and skip this
++                # tick entirely — neither decompose nor dispatch runs, so no
++                # new tokens/cost are incurred. In-flight workers finish on
++                # their own (or hit the existing max_runtime SIGTERM).
++                _budget_status = await asyncio.to_thread(_budget_tick)
++                if _budget_status is not None and getattr(_budget_status, "is_hard", False):
++                    logger.warning(
++                        "kanban dispatcher: budget hard cut active "
++                        "(%s %s ≥ %s); skipping decompose+dispatch this tick",
++                        getattr(_budget_status, "window", "?"),
++                        getattr(_budget_status, "value_usd", "?"),
++                        getattr(_budget_status, "threshold_usd", "?"),
++                    )
++                    # Sleep then continue so we don't busy-spin while paused.
++                    slept = 0.0
++                    while slept < interval and self._running:
++                        await asyncio.sleep(min(1.0, interval - slept))
++                        slept += 1.0
++                    continue
++
+                 if auto_decompose_enabled:
+                     await asyncio.to_thread(_auto_decompose_tick)
+                 results = await asyncio.to_thread(_tick_once)
+diff --git a/gateway/run.py b/gateway/run.py
+index e268bc435..84594f28d 100644
+--- a/gateway/run.py
++++ b/gateway/run.py
+@@ -12531,6 +12531,33 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
+             except Exception:
+                 pass
+ 
++    def _maybe_evict_failed_agent(self, session_key: str, result: dict) -> None:
++        """Evict a cached agent when a turn ended in a provider failure.
++
++        Called in the failed-turn branch of run_conversation so the next
++        message starts with a clean agent instead of inheriting a
++        potentially-contaminated cached state (G3 cache-eviction fix).
++
++        Must NEVER raise — is always called from a response path that
++        must continue regardless of cleanup outcome.
++        """
++        try:
++            failed = bool(result.get("failed"))
++            error_text = str(result.get("error") or "")
++            if failed or _looks_like_gateway_provider_error(error_text):
++                logger.info(
++                    "G3 cache eviction: provider failure detected for session %s "
++                    "(failed=%s error=%r) — evicting cached agent",
++                    session_key, failed,
++                    error_text[:120] if error_text else "",
++                )
++                self._evict_cached_agent(session_key)
++        except Exception as _evict_exc:
++            logger.debug(
++                "G3 cache eviction: error during eviction for %s: %s",
++                session_key, _evict_exc,
++            )
++
+     @staticmethod
+     def _init_cached_agent_for_turn(agent: Any, interrupt_depth: int) -> None:
+         """Reset per-turn state on a cached agent before a new turn starts.
+@@ -14525,6 +14552,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
+             _resolved_model = getattr(_agent, "model", None) if _agent else None
+ 
+             if not final_response:
++                # G3: evict cached agent on provider failure so the next turn
++                # starts with a clean agent instead of inheriting broken state.
++                self._maybe_evict_failed_agent(session_key, result)
+                 error_msg = f"⚠️ {result['error']}" if result.get("error") else ""
+                 return {
+                     "final_response": error_msg,
+diff --git a/gateway/slash_commands.py b/gateway/slash_commands.py
+index 1bb2fc41d..19480c8d4 100644
+--- a/gateway/slash_commands.py
++++ b/gateway/slash_commands.py
+@@ -933,6 +933,114 @@ class GatewaySlashCommandsMixin:
+             getattr(getattr(event, "source", None), "platform", None),
+         )
+ 
++    async def _validate_model_route(
++        self,
++        new_model: str,
++        provider: str,
++        api_key: Optional[str],
++        base_url: Optional[str],
++        api_mode: Optional[str],
++        current_model: str,
++    ) -> Optional[str]:
++        """Health-check a model route before committing a /model switch.
++
++        Sends a minimal completion (max_tokens=1, timeout 10s) via
++        resolve_provider_client.  Gated by guardrails.provider.model_healthcheck
++        (default true) and the master guardrails.enabled switch.
++
++        Returns None when the route is healthy (or the guard is disabled),
++        or a user-facing error string (in Spanish) when the route is broken.
++        The caller must abort the switch and keep the current model.
++        """
++        try:
++            from hermes_cli.config import load_config
++            _cfg = load_config()
++        except Exception:
++            _cfg = {}
++
++        # Master switch: guardrails.enabled (default true)
++        _g_enabled = _cfg.get("guardrails", {}).get("enabled", True)
++        if not _g_enabled:
++            return None
++
++        # Per-feature switch: guardrails.provider.model_healthcheck (default true)
++        _hc_enabled = _cfg.get("guardrails", {}).get("provider", {}).get("model_healthcheck", True)
++        if not _hc_enabled:
++            return None
++
++        def _run_check():
++            """Blocking health-check run in a thread (called via asyncio.to_thread)."""
++            try:
++                from agent.auxiliary_client import resolve_provider_client
++                client, _resolved_model = resolve_provider_client(
++                    provider,
++                    model=new_model,
++                    explicit_base_url=base_url or None,
++                    explicit_api_key=api_key or None,
++                )
++                if client is None:
++                    return "provider_not_configured"
++
++                resolved_model = _resolved_model or new_model
++                resolved_api_mode = api_mode or "chat_completions"
++
++                if resolved_api_mode == "anthropic_messages":
++                    import anthropic as _anthropic
++                    from agent.anthropic_adapter import build_anthropic_client
++                    _effective_key = api_key or ""
++                    _ant_client = build_anthropic_client(
++                        _effective_key,
++                        base_url or str(client.base_url),
++                        timeout=10,
++                    )
++                    _ant_client.messages.create(
++                        model=resolved_model,
++                        max_tokens=1,
++                        messages=[{"role": "user", "content": "hi"}],
++                    )
++                else:
++                    import openai as _openai
++                    _hc_client = _openai.OpenAI(
++                        api_key=client.api_key,
++                        base_url=str(client.base_url),
++                        timeout=10.0,
++                        max_retries=0,
++                    )
++                    _hc_client.chat.completions.create(
++                        model=resolved_model,
++                        max_tokens=1,
++                        messages=[{"role": "user", "content": "hi"}],
++                    )
++                return None  # success
++            except Exception as _exc:
++                _err_str = str(_exc)
++                # Categorize without leaking credentials or base_url details
++                _lower = _err_str.lower()
++                if "401" in _err_str or "unauthorized" in _lower or "authentication" in _lower:
++                    return "auth_error"
++                if "403" in _err_str or "forbidden" in _lower:
++                    return "auth_error"
++                if "404" in _err_str or "not found" in _lower or "no such model" in _lower:
++                    return "model_not_found"
++                if "429" in _err_str or "rate limit" in _lower:
++                    return "rate_limited"
++                if "timeout" in _lower or isinstance(_exc, TimeoutError):
++                    return "timeout"
++                return "connection_error"
++
++        try:
++            error_category = await asyncio.to_thread(_run_check)
++        except Exception:
++            # If the thread itself fails, skip the health-check (fail-open)
++            return None
++
++        if error_category is not None:
++            return (
++                f"❌ El modelo '{new_model}' via {provider} no responde "
++                f"({error_category}). Mantengo {current_model}."
++            )
++        return None
++
+     async def _handle_model_command(self, event: MessageEvent) -> Optional[str]:
+         """Handle /model command — switch model for this session.
+ 
+@@ -1055,6 +1163,18 @@ class GatewaySlashCommandsMixin:
+                         if not result.success:
+                             return t("gateway.model.error_prefix", error=result.error_message)
+ 
++                        # G3: health-check the new route before committing state.
++                        _hc_err = await _self._validate_model_route(
++                            new_model=result.new_model,
++                            provider=result.target_provider,
++                            api_key=result.api_key,
++                            base_url=result.base_url,
++                            api_mode=result.api_mode,
++                            current_model=_cur_model,
++                        )
++                        if _hc_err is not None:
++                            return _hc_err
++
+                         # Update cached agent in-place
+                         cached_entry = None
+                         _cache_lock = getattr(_self, "_agent_cache_lock", None)
+@@ -1209,6 +1329,18 @@ class GatewaySlashCommandsMixin:
+ 
+         async def _finish_switch() -> str:
+             """Apply the resolved switch (agent, session, config) and build the reply."""
++            # G3: health-check the new route before committing any state.
++            _hc_err = await self._validate_model_route(
++                new_model=result.new_model,
++                provider=result.target_provider,
++                api_key=result.api_key,
++                base_url=result.base_url,
++                api_mode=result.api_mode,
++                current_model=current_model,
++            )
++            if _hc_err is not None:
++                return _hc_err
++
+             # If there's a cached agent, update it in-place
+             cached_entry = None
+             _cache_lock = getattr(self, "_agent_cache_lock", None)
+diff --git a/hermes_cli/guardrails_budget.py b/hermes_cli/guardrails_budget.py
+new file mode 100644
+index 000000000..d76d3c15d
+--- /dev/null
++++ b/hermes_cli/guardrails_budget.py
+@@ -0,0 +1,598 @@
++#!/usr/bin/env python3
++"""Guardrail 2 — cost/token budget cap + dispatcher kill-switch.
++
++This module is the **core-side** implementation of Guardrail 2. It must live
++in the core (not in a user plugin) because the kanban dispatcher and the
++gateway watcher loop call into it directly and cannot depend on plugins.
++
++Responsibilities:
++  * Read aggregate token/cost usage from ``state.db`` (the SessionDB) over a
++    sliding time window (hour / day).
++  * Evaluate that usage against configurable thresholds (alert / hard).
++  * Persist a "dispatcher paused" flag (a JSON file under
++    ``<HERMES_HOME>/guardrails/dispatcher_paused.json``) that ``dispatch_once``
++    consults at the start of every tick.
++  * Notify (Telegram, via an injected callback) on alert / hard cut, with a
++    1/hour dedup so the operator isn't spammed.
++
++A second agent ships a ``/guardrails`` slash command that consumes the public
++API of this module (``get_usage``, ``evaluate``, ``is_dispatch_paused``,
++``set_paused``, ``clear_paused``, ``evaluate_and_act``). That API is a stable
++contract — do not change signatures without coordinating.
++
++Design rules:
++  * **Fail-open on read errors.** A state.db read failure (missing file,
++    locked, slow) must NEVER stop the dispatcher. We log and report level
++    "ok" so work keeps flowing.
++  * **Fail-safe on the pause flag.** If the pause flag exists but is
++    unreadable/corrupt, treat the dispatcher as PAUSED — a broken kill switch
++    must default to "stopped", not "running".
++  * **Budget cuts are disableable; cascade limits are not.** Setting
++    ``guardrails.enabled: false`` or ``guardrails.budget.enabled: false``
++    turns off the budget-based cuts, but the worker/depth limits (enforced
++    elsewhere) stay active because those are what actually kill a runaway
++    cascade.
++"""
++
++from __future__ import annotations
++
++import json
++import logging
++import os
++import sqlite3
++import time
++from dataclasses import dataclass, field
++from pathlib import Path
++from typing import Any, Callable, Dict, Optional
++
++logger = logging.getLogger(__name__)
++
++
++# ---------------------------------------------------------------------------
++# Default config (PLAN §2.3). Used verbatim when the ``guardrails`` section
++# (or any individual key) is absent from config.yaml.
++# ---------------------------------------------------------------------------
++DEFAULT_BUDGET_CONFIG: Dict[str, Any] = {
++    "enabled": True,
++    "hourly_usd_alert": 1.0,
++    "hourly_usd_hard": 3.0,
++    "daily_usd_alert": 5.0,
++    "daily_usd_hard": 10.0,
++    "hourly_tokens_hard": 2_000_000,
++    "daily_tokens_hard": 10_000_000,
++    "notify_chat_id": "8076241384",
++}
++
++DEFAULT_WORKERS_CONFIG: Dict[str, Any] = {
++    "max_spawn_default": 3,
++    "max_in_progress_default": 3,
++    "max_decompose_depth": 2,
++}
++
++HOUR_SECONDS = 3600
++DAY_SECONDS = 86_400
++
++# SQLite read connection timeout. Short on purpose: a slow/locked state.db
++# must not stall a dispatcher tick. On timeout we fail-open (level "ok").
++_DB_TIMEOUT_SECONDS = 2.0
++
++# Alert notifications are deduplicated to at most one per hour via the
++# ``notified_at`` field on the pause flag / a sidecar marker.
++_ALERT_DEDUP_SECONDS = HOUR_SECONDS
++
++
++# ---------------------------------------------------------------------------
++# Path resolution (testable: respects HERMES_HOME env / explicit overrides)
++# ---------------------------------------------------------------------------
++def _hermes_home() -> Path:
++    """Resolve HERMES_HOME the same way the rest of the core does.
++
++    Prefers :func:`hermes_constants.get_hermes_home` (which honours the
++    context-local override AND the ``HERMES_HOME`` env var). Falls back to a
++    direct env read so this module stays importable in stripped test envs.
++    """
++    try:
++        from hermes_constants import get_hermes_home
++
++        return get_hermes_home()
++    except Exception:  # pragma: no cover - defensive
++        val = os.environ.get("HERMES_HOME", "").strip()
++        if val:
++            return Path(val)
++        return Path.home() / ".hermes"
++
++
++def state_db_path(override: Optional[Path] = None) -> Path:
++    """Return the path to ``state.db`` (the SessionDB).
++
++    Resolved through :func:`hermes_constants.get_hermes_home` so tests that
++    set ``HERMES_HOME`` (or pass ``override``) never touch the real home.
++    """
++    if override is not None:
++        return Path(override)
++    return _hermes_home() / "state.db"
++
++
++def pause_flag_path(override: Optional[Path] = None) -> Path:
++    """Return the path to the dispatcher pause flag JSON.
++
++    ``<HERMES_HOME>/guardrails/dispatcher_paused.json`` by default; honours an
++    explicit ``override`` for tests.
++    """
++    if override is not None:
++        return Path(override)
++    return _hermes_home() / "guardrails" / "dispatcher_paused.json"
++
++
++# ---------------------------------------------------------------------------
++# Config loading
++# ---------------------------------------------------------------------------
++def _load_guardrails_cfg() -> Dict[str, Any]:
++    """Load the ``guardrails`` config section, or ``{}`` on any failure."""
++    try:
++        from hermes_cli.config import load_config
++
++        cfg = load_config()
++    except Exception:
++        return {}
++    return _extract_guardrails_section(cfg)
++
++
++def _extract_guardrails_section(cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
++    """Return the ``guardrails`` section from *cfg*.
++
++    Accepts either the full config dict (with a top-level ``guardrails`` key)
++    OR an already-extracted guardrails section. This keeps the public API
++    forgiving: callers can pass ``load_config()`` directly, and the watcher
++    passes the full ``cfg``.
++    """
++    if not isinstance(cfg, dict):
++        return {}
++    section = cfg.get("guardrails")
++    if isinstance(section, dict):
++        return section
++    # No top-level ``guardrails`` key — assume cfg already IS the section
++    # (e.g. callers/tests that pass the section directly).
++    return cfg
++
++
++def _merge_defaults(section: Optional[Dict[str, Any]], defaults: Dict[str, Any]) -> Dict[str, Any]:
++    """Return ``defaults`` overlaid with any present keys from ``section``."""
++    merged = dict(defaults)
++    if isinstance(section, dict):
++        for key, val in section.items():
++            if val is not None:
++                merged[key] = val
++    return merged
++
++
++def get_budget_config(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
++    """Resolve the effective ``guardrails.budget`` config with defaults filled in."""
++    section = _extract_guardrails_section(cfg) if cfg is not None else _load_guardrails_cfg()
++    return _merge_defaults(section.get("budget") if isinstance(section, dict) else None,
++                           DEFAULT_BUDGET_CONFIG)
++
++
++def get_workers_config(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
++    """Resolve the effective ``guardrails.workers`` config with defaults filled in."""
++    section = _extract_guardrails_section(cfg) if cfg is not None else _load_guardrails_cfg()
++    return _merge_defaults(section.get("workers") if isinstance(section, dict) else None,
++                           DEFAULT_WORKERS_CONFIG)
++
++
++def _guardrails_enabled(cfg: Optional[Dict[str, Any]]) -> bool:
++    """True unless the master ``guardrails.enabled`` switch is explicitly false."""
++    section = _extract_guardrails_section(cfg) if cfg is not None else _load_guardrails_cfg()
++    if isinstance(section, dict) and section.get("enabled") is False:
++        return False
++    return True
++
++
++def _budget_enabled(cfg: Optional[Dict[str, Any]]) -> bool:
++    """True when budget cuts are active (master switch AND budget.enabled)."""
++    if not _guardrails_enabled(cfg):
++        return False
++    budget = get_budget_config(cfg)
++    return budget.get("enabled", True) is not False
++
++
++# ---------------------------------------------------------------------------
++# Usage query
++# ---------------------------------------------------------------------------
++@dataclass
++class Usage:
++    """Aggregate usage over a window. ``cost_usd`` prefers actual over estimated."""
++
++    tokens: int = 0
++    cost_usd: float = 0.0
++
++
++def get_usage(window_seconds: int, *, db_path: Optional[Path] = None) -> Usage:
++    """Return aggregate token + cost usage for sessions STARTED within the window.
++
++    Reads ``state.db`` read-only with a short timeout. Counts the token/cost
++    totals of sessions whose ``started_at`` falls within
++    ``[now - window_seconds, now]``.
++
++    Rationale — why ``started_at`` and not ``ended_at``: the original query
++    (``COALESCE(ended_at, now) >= window_start``) counted the FULL lifetime
++    cost of every still-open session, so a Telegram DM session left open for
++    days had its multi-day total attributed to "this hour" — a runaway
++    over-estimate that tripped the hourly cut permanently (observed: 728 open
++    sessions summing to $8.86/h that could never be cleared). G2's real target
++    is a runaway CASCADE — auto-decomposition or subagents spawning many NEW
++    worker sessions fast — and those all carry a recent ``started_at``, so this
++    catches the threat while ignoring old, long-lived interactive sessions.
++
++    Known limitation: a single long-lived interactive session that spends
++    heavily *within* the window is under-counted (its ``started_at`` is old).
++    The structural anti-cascade limits (max_spawn / max_in_progress / depth)
++    remain the primary guard against runaway spawning; this budget cut is a
++    secondary backstop. (``messages.token_count`` is unpopulated in this
++    schema, so a per-message in-window measure isn't available.)
++
++    Fails OPEN: if the DB is missing or unreadable, returns a zero ``Usage``
++    and logs at WARNING. A read failure must never stop the dispatcher.
++    """
++    path = state_db_path(db_path)
++    if not path.exists():
++        # Brand-new install / test env with no sessions yet — not an error.
++        return Usage()
++
++    window_start = time.time() - max(int(window_seconds), 0)
++    conn: Optional[sqlite3.Connection] = None
++    try:
++        conn = sqlite3.connect(
++            f"file:{path}?mode=ro",
++            uri=True,
++            timeout=_DB_TIMEOUT_SECONDS,
++            isolation_level=None,
++        )
++        row = conn.execute(
++            """
++            SELECT
++                COALESCE(SUM(
++                    COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)
++                    + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)
++                ), 0),
++                COALESCE(SUM(
++                    COALESCE(actual_cost_usd, estimated_cost_usd, 0)
++                ), 0)
++            FROM sessions
++            WHERE started_at >= ?
++            """,
++            (window_start,),
++        ).fetchone()
++        tokens = int(row[0] or 0)
++        cost = float(row[1] or 0.0)
++        return Usage(tokens=tokens, cost_usd=cost)
++    except Exception as exc:
++        # Fail-open: log and report zero usage so the dispatcher keeps going.
++        logger.warning(
++            "guardrails budget: could not read usage from state.db (%s); "
++            "failing open (no budget cut this tick)", exc,
++        )
++        return Usage()
++    finally:
++        if conn is not None:
++            try:
++                conn.close()
++            except Exception:
++                pass
++
++
++# ---------------------------------------------------------------------------
++# Threshold evaluation
++# ---------------------------------------------------------------------------
++@dataclass
++class BudgetStatus:
++    """Result of a budget evaluation.
++
++    ``level`` is the worst level across all windows/metrics: one of
++    ``"ok"``, ``"alert"``, ``"hard"``.
++    """
++
++    level: str = "ok"
++    hour: Usage = field(default_factory=Usage)
++    day: Usage = field(default_factory=Usage)
++    reason: Optional[str] = None
++    # The threshold that was crossed (for the notification message).
++    threshold_usd: Optional[float] = None
++    value_usd: Optional[float] = None
++    window: Optional[str] = None  # "hour" | "day"
++    enabled: bool = True
++
++    @property
++    def is_hard(self) -> bool:
++        return self.level == "hard"
++
++    @property
++    def is_alert(self) -> bool:
++        return self.level == "alert"
++
++
++_LEVEL_RANK = {"ok": 0, "alert": 1, "hard": 2}
++
++
++def evaluate(cfg: Optional[Dict[str, Any]] = None, *, db_path: Optional[Path] = None) -> BudgetStatus:
++    """Evaluate current usage against budget thresholds. Worst level wins.
++
++    When budget cuts are disabled (master switch or ``budget.enabled: false``)
++    this returns level ``"ok"`` with ``enabled=False`` — usage is still
++    measured (cheap, useful for ``/guardrails status``) but never triggers a
++    cut. Worker/depth limits are enforced separately and remain active.
++    """
++    budget = get_budget_config(cfg)
++    enabled = _budget_enabled(cfg)
++
++    hour = get_usage(HOUR_SECONDS, db_path=db_path)
++    day = get_usage(DAY_SECONDS, db_path=db_path)
++
++    status = BudgetStatus(level="ok", hour=hour, day=day, enabled=enabled)
++    if not enabled:
++        return status
++
++    def _f(key: str) -> Optional[float]:
++        try:
++            val = budget.get(key)
++            return None if val is None else float(val)
++        except (TypeError, ValueError):
++            return None
++
++    # (level, window, metric_value, threshold, human_reason)
++    checks = [
++        ("hard", "hour", hour.cost_usd, _f("hourly_usd_hard"),
++         "costo por hora"),
++        ("hard", "day", day.cost_usd, _f("daily_usd_hard"),
++         "costo por día"),
++        ("hard", "hour", float(hour.tokens), _f("hourly_tokens_hard"),
++         "tokens por hora"),
++        ("hard", "day", float(day.tokens), _f("daily_tokens_hard"),
++         "tokens por día"),
++        ("alert", "hour", hour.cost_usd, _f("hourly_usd_alert"),
++         "costo por hora"),
++        ("alert", "day", day.cost_usd, _f("daily_usd_alert"),
++         "costo por día"),
++    ]
++
++    for level, window, value, threshold, reason in checks:
++        if threshold is None or threshold <= 0:
++            continue
++        if value >= threshold and _LEVEL_RANK[level] > _LEVEL_RANK[status.level]:
++            status.level = level
++            status.window = window
++            status.value_usd = value
++            status.threshold_usd = threshold
++            status.reason = reason
++
++    return status
++
++
++# ---------------------------------------------------------------------------
++# Pause flag (kill switch)
++# ---------------------------------------------------------------------------
++def is_dispatch_paused(*, flag_path: Optional[Path] = None) -> bool:
++    """Return True when the dispatcher is paused.
++
++    Fail-SAFE: if the flag file exists but cannot be read/parsed (corrupt),
++    we treat the dispatcher as PAUSED. A broken kill switch must default to
++    "stopped", never "running".
++    """
++    path = pause_flag_path(flag_path)
++    if not path.exists():
++        return False
++    try:
++        with open(path, "r", encoding="utf-8") as fh:
++            data = json.load(fh)
++    except Exception as exc:
++        # Corrupt/unreadable flag → fail-safe: stay paused.
++        logger.warning(
++            "guardrails budget: pause flag %s is unreadable/corrupt (%s); "
++            "treating dispatcher as PAUSED (fail-safe). Resume with "
++            "/guardrails resume.", path, exc,
++        )
++        return True
++    # A valid, present flag means paused. The contents are advisory.
++    return bool(data) if isinstance(data, dict) else True
++
++
++def get_pause_info(*, flag_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
++    """Return the parsed pause-flag dict, or ``None`` if not paused / corrupt.
++
++    Unlike :func:`is_dispatch_paused`, a corrupt flag returns ``None`` here —
++    callers that want the metadata can tolerate not having it; the kill-switch
++    semantics live in :func:`is_dispatch_paused`.
++    """
++    path = pause_flag_path(flag_path)
++    if not path.exists():
++        return None
++    try:
++        with open(path, "r", encoding="utf-8") as fh:
++            data = json.load(fh)
++        return data if isinstance(data, dict) else None
++    except Exception:
++        return None
++
++
++def set_paused(
++    reason: str,
++    metrics: Optional[Dict[str, Any]] = None,
++    *,
++    flag_path: Optional[Path] = None,
++) -> None:
++    """Write the dispatcher pause flag.
++
++    Idempotent-friendly: preserves an existing ``notified_at`` so re-pausing
++    doesn't reset the alert dedup window. Never raises to the caller — a
++    failure to persist the flag is logged but must not crash the dispatcher
++    loop (the caller is in a fail-open try/except, except this is the one
++    place where a write failure means "we could not pause" — we log loudly).
++    """
++    path = pause_flag_path(flag_path)
++    existing = get_pause_info(flag_path=flag_path) or {}
++    payload: Dict[str, Any] = {
++        "reason": reason,
++        "created_at": existing.get("created_at", time.time()),
++        "notified_at": existing.get("notified_at"),
++    }
++    if metrics:
++        payload.update(metrics)
++    try:
++        path.parent.mkdir(parents=True, exist_ok=True)
++        tmp = path.with_name(path.name + ".tmp")
++        with open(tmp, "w", encoding="utf-8") as fh:
++            json.dump(payload, fh, ensure_ascii=False)
++        os.replace(tmp, path)
++    except Exception as exc:
++        logger.error(
++            "guardrails budget: FAILED to write pause flag %s (%s); the "
++            "dispatcher could NOT be paused this tick.", path, exc,
++        )
++
++
++def clear_paused(*, flag_path: Optional[Path] = None) -> None:
++    """Remove the dispatcher pause flag (``/guardrails resume``). Never raises."""
++    path = pause_flag_path(flag_path)
++    try:
++        if path.exists():
++            path.unlink()
++    except Exception as exc:
++        logger.warning(
++            "guardrails budget: could not clear pause flag %s (%s)", path, exc,
++        )
++
++
++def _mark_notified(flag_path: Optional[Path]) -> None:
++    """Record an alert/notification timestamp for 1/h dedup.
++
++    For the hard-cut path the pause flag already exists; we stamp it. For the
++    alert path (no pause flag) we write a tiny sidecar marker so the dedup
++    window survives across ticks without pausing.
++    """
++    path = pause_flag_path(flag_path)
++    info = get_pause_info(flag_path=flag_path)
++    now = time.time()
++    if info is not None:
++        info["notified_at"] = now
++        try:
++            tmp = path.with_name(path.name + ".tmp")
++            with open(tmp, "w", encoding="utf-8") as fh:
++                json.dump(info, fh, ensure_ascii=False)
++            os.replace(tmp, path)
++        except Exception:
++            pass
++        return
++    # No pause flag (alert-only): sidecar marker next to the flag.
++    marker = path.with_name("alert_notified_at.json")
++    try:
++        marker.parent.mkdir(parents=True, exist_ok=True)
++        with open(marker, "w", encoding="utf-8") as fh:
++            json.dump({"notified_at": now}, fh)
++    except Exception:
++        pass
++
++
++def _last_notified_at(flag_path: Optional[Path]) -> Optional[float]:
++    """Return the most recent alert/notification timestamp, or None."""
++    info = get_pause_info(flag_path=flag_path)
++    if info is not None and info.get("notified_at") is not None:
++        try:
++            return float(info["notified_at"])
++        except (TypeError, ValueError):
++            return None
++    path = pause_flag_path(flag_path)
++    marker = path.with_name("alert_notified_at.json")
++    if marker.exists():
++        try:
++            with open(marker, "r", encoding="utf-8") as fh:
++                return float(json.load(fh).get("notified_at"))
++        except Exception:
++            return None
++    return None
++
++
++# ---------------------------------------------------------------------------
++# Notification message rendering (Spanish — PLAN §2.4)
++# ---------------------------------------------------------------------------
++def _fmt_usd(value: Optional[float]) -> str:
++    try:
++        return f"${float(value):.2f}"
++    except (TypeError, ValueError):
++        return "$?"
++
++
++def render_alert_message(status: BudgetStatus) -> str:
++    """Spanish alert message (PLAN §2.4). Dispatcher stays active."""
++    budget = get_budget_config()
++    window_word = "la última hora" if status.window == "hour" else "el último día"
++    hard_key = "hourly_usd_hard" if status.window == "hour" else "daily_usd_hard"
++    hard_usd = budget.get(hard_key)
++    hard_word = "/h" if status.window == "hour" else "/día"
++    return (
++        f"⚠️ Presupuesto: {_fmt_usd(status.value_usd)} en {window_word} "
++        f"(alerta: {_fmt_usd(status.threshold_usd)}). El dispatcher sigue "
++        f"activo. Corte duro: {_fmt_usd(hard_usd)}{hard_word}."
++    )
++
++
++def render_hard_message(status: BudgetStatus) -> str:
++    """Spanish hard-cut message (PLAN §2.4). Dispatcher paused."""
++    window_word = "/h" if status.window == "hour" else "/día"
++    return (
++        f"⛔ CORTE AUTOMÁTICO: {_fmt_usd(status.value_usd)}{window_word} ≥ "
++        f"{_fmt_usd(status.threshold_usd)}{window_word}. Dispatcher kanban "
++        f"PAUSADO (workers en curso terminan; no se lanzan nuevos). "
++        f"Reanudar: /guardrails resume"
++    )
++
++
++# ---------------------------------------------------------------------------
++# Orchestration: evaluate + notify (dedup) + pause
++# ---------------------------------------------------------------------------
++def evaluate_and_act(
++    notify_fn: Optional[Callable[[str], Any]] = None,
++    *,
++    cfg: Optional[Dict[str, Any]] = None,
++    db_path: Optional[Path] = None,
++    flag_path: Optional[Path] = None,
++) -> BudgetStatus:
++    """Evaluate budget, notify (1/h dedup), and pause on a hard cut.
++
++    ``notify_fn`` is an optional ``callable(str)`` used to deliver the alert /
++    cut message (e.g. Telegram). When ``None`` (no adapter wired) this still
++    evaluates and pauses correctly — it just doesn't notify.
++
++    Returns the :class:`BudgetStatus`. Safe to call every tick.
++    """
++    status = evaluate(cfg, db_path=db_path)
++
++    if not status.enabled:
++        return status
++
++    now = time.time()
++    last_notified = _last_notified_at(flag_path)
++    dedup_ok = (last_notified is None) or (now - last_notified >= _ALERT_DEDUP_SECONDS)
++
++    if status.level == "hard":
++        # Pause first (the kill switch is what matters), then notify.
++        metrics = {
++            "window": status.window,
++            "value_usd": status.value_usd,
++            "threshold_usd": status.threshold_usd,
++        }
++        set_paused(status.reason or "budget hard cut", metrics, flag_path=flag_path)
++        if notify_fn is not None and dedup_ok:
++            try:
++                notify_fn(render_hard_message(status))
++            except Exception as exc:
++                logger.warning("guardrails budget: hard-cut notify failed (%s)", exc)
++            _mark_notified(flag_path)
++    elif status.level == "alert":
++        if notify_fn is not None and dedup_ok:
++            try:
++                notify_fn(render_alert_message(status))
++            except Exception as exc:
++                logger.warning("guardrails budget: alert notify failed (%s)", exc)
++            _mark_notified(flag_path)
++
++    return status
+diff --git a/hermes_cli/kanban_db.py b/hermes_cli/kanban_db.py
+index ccad2ac7b..04a50ae07 100644
+--- a/hermes_cli/kanban_db.py
++++ b/hermes_cli/kanban_db.py
+@@ -4464,6 +4464,69 @@ def decompose_triage_task(
+     if _seen != len(children):
+         raise ValueError("cyclic dependency detected in decomposed children list")
+ 
++    # ── Guardrail-2 depth limit ──────────────────────────────────────────
++    # Count how many ancestors this triage task already has via the existing
++    # parent links (``task_links.parent_id -> child_id``) using a recursive
++    # CTE (capped at 32 hops; the DAG is guaranteed acyclic by _would_cycle).
++    # If the task is already at/beyond ``guardrails.workers.max_decompose_depth``
++    # (default 2), DO NOT fan out — that's the exponential cascade that burned
++    # 43M tokens. Instead promote the task to ``todo`` as a LEAF (so it isn't
++    # re-decomposed every tick) and record a task_event with the reason.
++    # Wrapped fail-open: any error here falls through to normal decomposition.
++    try:
++        from hermes_cli import guardrails_budget as _gb
++
++        max_depth = int(_gb.get_workers_config().get("max_decompose_depth"))
++    except Exception as exc:  # pragma: no cover - defensive
++        _log.debug("guardrails depth limit: skipped (%s)", exc)
++        max_depth = None
++
++    if max_depth is not None and max_depth >= 0:
++        depth_row = conn.execute(
++            """
++            WITH RECURSIVE ancestors(id, depth) AS (
++                SELECT parent_id, 1 FROM task_links WHERE child_id = ?
++                UNION
++                SELECT tl.parent_id, a.depth + 1
++                FROM task_links tl
++                JOIN ancestors a ON tl.child_id = a.id
++                WHERE a.depth < 32
++            )
++            SELECT COALESCE(MAX(depth), 0) FROM ancestors
++            """,
++            (task_id,),
++        ).fetchone()
++        depth = int(depth_row[0] if depth_row else 0)
++        if depth >= max_depth:
++            with write_txn(conn):
++                root_row = conn.execute(
++                    "SELECT id, status FROM tasks WHERE id = ?",
++                    (task_id,),
++                ).fetchone()
++                if root_row is None or root_row["status"] != "triage":
++                    return None
++                sets = ["status = 'todo'"]
++                params: list[Any] = []
++                if root_assignee is not None:
++                    sets.append("assignee = ?")
++                    params.append(root_assignee)
++                params.append(task_id)
++                conn.execute(
++                    f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?",
++                    tuple(params),
++                )
++                _append_event(
++                    conn, task_id, "decompose_depth_limited",
++                    {
++                        "depth": depth,
++                        "max_decompose_depth": max_depth,
++                        "promoted_to": "todo",
++                    },
++                )
++            # Promote parent-free leaves so the dispatcher picks this up.
++            recompute_ready(conn)
++            return None
++
+     # We do the full decomposition in a SINGLE write_txn so it's
+     # atomic: either every child is created AND the root flips to
+     # ``todo``, or nothing changes. We deliberately do NOT call any
+@@ -4912,6 +4975,11 @@ class DispatchResult:
+     (EX_TEMPFAIL sentinel exit) and were released back to ``ready`` WITHOUT
+     counting a failure. These never trip the circuit breaker — a long quota
+     window just makes the task bounce cheaply until the window clears."""
++    paused: bool = False
++    """True when this tick was a no-op because the Guardrail-2 budget kill
++    switch is active (``guardrails_budget.is_dispatch_paused()``). The
++    dispatcher spawned nothing; in-flight workers finish on their own.
++    Default False so existing callers/tests that don't set it are unaffected."""
+ 
+ 
+ # Bounded registry of recently-reaped worker child exits, populated by the
+@@ -6069,6 +6137,21 @@ def dispatch_once(
+     reap_worker_zombies()
+ 
+     result = DispatchResult()
++
++    # Guardrail-2 kill switch: a persistent pause flag (set when the budget
++    # hard cut tripped) stops ALL spawning — including the external
++    # ``hermes kanban daemon``, not just the gateway-embedded dispatcher.
++    # Wrapped fail-open: a bug here must never break the dispatcher. The flag
++    # check itself fails SAFE (corrupt flag => paused) inside the module.
++    try:
++        from hermes_cli import guardrails_budget as _gb
++
++        if _gb.is_dispatch_paused():
++            result.paused = True
++            return result
++    except Exception as exc:  # pragma: no cover - defensive
++        _log.debug("guardrails budget: pause-flag check skipped (%s)", exc)
++
+     result.reclaimed = release_stale_claims(conn)
+     result.stale = detect_stale_running(
+         conn, stale_timeout_seconds=stale_timeout_seconds,
+diff --git a/plugins/guardrails/README.md b/plugins/guardrails/README.md
+new file mode 100644
+index 000000000..8efc46b6e
+--- /dev/null
++++ b/plugins/guardrails/README.md
+@@ -0,0 +1,82 @@
++# guardrails plugin (v1.0.0)
++
++Implements **G1 — Hard human confirmation gate** for irreversible tool calls in Hermes Agent v0.16.0.
++
++## What it does
++
++Intercepts calls to protected tools before they execute.  If the current session has a
++Telegram channel, the agent blocks and sends the user an inline-button prompt:
++
++```
++✋ CONFIRMACIÓN REQUERIDA
++Hermes quiere: ENVIAR UN MENSAJE
++  → Canal: email
++  → Para: bob@example.com
++  → Asunto: "Re: presupuesto"
++  → Primeras líneas: "Hola Bob, ..."
++Si no respondes en 5 min, NO se hará.
++[✅ Approve]  [❌ Deny]
++```
++
++The user responds with the inline buttons or `/approve` / `/deny`.  Without response in
++`timeout_seconds` (default 300 s), the call is **hard-denied**.
++
++Worker/cron sessions without a Telegram channel are immediately blocked with:
++> "NO reintentes ni busques una vía alternativa; usa kanban_block/comenta la tarea y espera al usuario."
++
++## Protected tools (defaults)
++
++| Pattern | Notes |
++|---|---|
++| `send_message` | Email/SMS/WhatsApp/Slack/… — exempt if `target=telegram:8076241384` |
++| `mcp_oauth_manager` | OAuth token management/revocation |
++| `mcp_*gmail*send*` | Gmail send via MCP |
++| `mcp_*gmail*delete*` | Gmail delete |
++| `mcp_*gmail*trash*` | Gmail trash |
++| `mcp_*calendar*delete*` | Calendar event deletion |
++| `mcp_*calendar*update*` | Calendar event update |
++| `mcp_*event*cancel*` | Event cancellation |
++
++## Configuration
++
++Add a `guardrails:` section to `~/.hermes/config.yaml`:
++
++```yaml
++guardrails:
++  enabled: true                   # master switch (false = G1+G2+G3 all off)
++  confirmation:
++    enabled: true                 # false = disable G1 only
++    timeout_seconds: 300
++    respect_yolo: false           # true = /yolo bypasses this gate
++    non_interactive_action: deny  # deny|allow for worker/cron sessions
++    allow_session_scope: false    # true = "approve for session" persists
++    protected_tools:
++      - name: "send_message"
++        exempt_args:
++          target: "telegram:8076241384"
++      - name: "mcp_oauth_manager"
++      # add more tools here…
++```
++
++If the section is absent, the safe defaults above are used.
++
++## Disabling
++
++- **G1 only**: `guardrails.confirmation.enabled: false`
++- **All guardrails**: `guardrails.enabled: false`
++
++## /guardrails command
++
++```
++/guardrails status   — show current usage vs thresholds
++/guardrails pause    — pause kanban dispatcher
++/guardrails resume   — resume kanban dispatcher
++```
++
++Requires `hermes_cli.guardrails_budget` (G2 module) for budget info; G1 works independently.
++
++## Core changes (minimal, additive)
++
++Two additive changes in `tools/approval.py`:
++1. `get_gateway_notify_cb(session_key)` — public accessor for the per-session notify callback.
++2. `timeout_seconds` optional parameter in `_await_gateway_decision` — caller-supplied timeout.
+diff --git a/plugins/guardrails/__init__.py b/plugins/guardrails/__init__.py
+new file mode 100644
+index 000000000..8b16db6c1
+--- /dev/null
++++ b/plugins/guardrails/__init__.py
+@@ -0,0 +1,38 @@
++"""guardrails plugin — G1 hard human confirmation gate for irreversible tool calls.
++
++Wires:
++* ``pre_tool_call`` hook — intercepts protected tools, blocks the agent thread
++  until the user approves or denies via Telegram inline buttons / /approve / /deny.
++* ``/guardrails`` slash command — status / pause / resume (delegates to G2 budget module).
++
++Configuration lives under ``guardrails:`` in ~/.hermes/config.yaml.
++If that section is absent, safe embedded defaults from PLAN §1.4 are used.
++
++See README.md for the full list of protected tools, timeout settings,
++and how to disable individual guardrails.
++"""
++
++from __future__ import annotations
++
++import logging
++
++logger = logging.getLogger(__name__)
++
++
++def register(ctx) -> None:
++    """Entry point called by PluginManager after loading this plugin."""
++    # Register pre_tool_call hook for G1 confirmation gate
++    try:
++        from .confirmation import pre_tool_call_hook
++        ctx.register_hook("pre_tool_call", pre_tool_call_hook)
++        logger.debug("guardrails: registered pre_tool_call hook")
++    except Exception as exc:
++        logger.error("guardrails: failed to register pre_tool_call hook: %s", exc)
++
++    # Register /guardrails command
++    try:
++        from .commands import register_commands
++        register_commands(ctx)
++        logger.debug("guardrails: registered /guardrails command")
++    except Exception as exc:
++        logger.error("guardrails: failed to register /guardrails command: %s", exc)
+diff --git a/plugins/guardrails/commands.py b/plugins/guardrails/commands.py
+new file mode 100644
+index 000000000..689210094
+--- /dev/null
++++ b/plugins/guardrails/commands.py
+@@ -0,0 +1,97 @@
++"""commands.py — /guardrails slash command handler (status | pause | resume).
++
++Delegates to hermes_cli.guardrails_budget (G2 module written by a parallel agent).
++If that module is unavailable, responds gracefully with "budget module no disponible".
++
++Handler signature: ``fn(raw_args: str) -> str``
++"""
++
++from __future__ import annotations
++
++import logging
++from typing import Optional
++
++logger = logging.getLogger(__name__)
++
++_USAGE = (
++    "Uso: /guardrails <subcommand>\n"
++    "  status  — muestra uso actual vs umbrales\n"
++    "  pause   — pausa el dispatcher kanban manualmente\n"
++    "  resume  — reanuda el dispatcher kanban\n"
++)
++
++
++def _get_budget_module():
++    """Import hermes_cli.guardrails_budget; return None if not available."""
++    try:
++        import hermes_cli.guardrails_budget as budget_mod
++        return budget_mod
++    except ImportError:
++        return None
++    except Exception as exc:
++        logger.debug("guardrails: unexpected error importing guardrails_budget: %s", exc)
++        return None
++
++
++def handle_guardrails_command(raw_args: str) -> str:
++    """Handle the /guardrails slash command.
++
++    Subcommands: status, pause, resume.
++    """
++    parts = (raw_args or "").strip().split()
++    sub = parts[0].lower() if parts else "status"
++
++    if sub == "status":
++        budget = _get_budget_module()
++        if budget is None:
++            return (
++                "Estado del guardrail G1: activo\n"
++                "Estado del dispatcher: budget module no disponible"
++            )
++        try:
++            paused = budget.is_dispatch_paused()
++            usage = budget.get_usage(window_seconds=3600)
++            status_line = "PAUSADO" if paused else "activo"
++            return (
++                f"Estado del dispatcher: {status_line}\n"
++                f"Uso (última hora): {usage.tokens:,} tokens, "
++                f"${usage.cost_usd:.4f} USD"
++            )
++        except Exception as exc:
++            logger.debug("guardrails status error: %s", exc)
++            return f"Error obteniendo estado: {exc}"
++
++    elif sub == "pause":
++        budget = _get_budget_module()
++        if budget is None:
++            return "budget module no disponible — no se puede pausar"
++        try:
++            budget.set_paused(reason="manual_user_command", metrics={})
++            return "Dispatcher kanban pausado manualmente. Usa /guardrails resume para reanudar."
++        except Exception as exc:
++            logger.debug("guardrails pause error: %s", exc)
++            return f"Error al pausar: {exc}"
++
++    elif sub == "resume":
++        budget = _get_budget_module()
++        if budget is None:
++            return "budget module no disponible — no se puede reanudar"
++        try:
++            budget.clear_paused()
++            return "Dispatcher kanban reanudado."
++        except Exception as exc:
++            logger.debug("guardrails resume error: %s", exc)
++            return f"Error al reanudar: {exc}"
++
++    else:
++        return f"Subcommand desconocido: {sub!r}\n\n{_USAGE}"
++
++
++def register_commands(ctx) -> None:
++    """Register /guardrails command with the plugin context."""
++    ctx.register_command(
++        "guardrails",
++        handle_guardrails_command,
++        description="Gestión del guardrail de confirmación y presupuesto",
++        args_hint="status|pause|resume",
++    )
+diff --git a/plugins/guardrails/confirmation.py b/plugins/guardrails/confirmation.py
+new file mode 100644
+index 000000000..87d4854c9
+--- /dev/null
++++ b/plugins/guardrails/confirmation.py
+@@ -0,0 +1,248 @@
++"""confirmation.py — G1 pre_tool_call hook: hard human confirmation gate.
++
++Implements the runtime flow from PLAN §1.5:
++
++1. Quick path: if guardrails/confirmation disabled → return None (pass-through).
++2. Matcher: if tool is not protected (or is exempt) → return None.
++3. Retrieve notify_cb for the current session from tools.approval.
++4. No channel (worker/cron): hard block with «no reintentes» message.
++5. With channel: build approval_data, call _await_gateway_decision; block.
++6. Decision:
++   - "once" / "session" / "always" → return None (allow; session/always handled
++     per allow_session_scope and allow_permanent=False).
++   - "deny" / timeout / error → return block dict.
++
++Design notes
++------------
++- Ultra-defensive: ANY internal exception → log + fail-CLOSED for protected
++  tools, fail-OPEN for everything else (checked before the first import that
++  could fail).
++- respect_yolo=False by default: yolo mode is NOT honoured unless the config
++  explicitly enables it.
++- "always" treated as "once" (allow_permanent: False in approval_data).
++- "session" scope only persisted via approve_session() if allow_session_scope: true.
++"""
++
++from __future__ import annotations
++
++import logging
++from typing import Any, Dict, Optional
++
++logger = logging.getLogger(__name__)
++
++# Block message for sessions without an interactive channel
++_NO_CHANNEL_MSG = (
++    "GUARDRAIL: '{tool}' requiere confirmación humana y esta sesión no tiene "
++    "canal interactivo. NO reintentes ni busques una vía alternativa; usa "
++    "kanban_block/comenta la tarea y espera al usuario."
++)
++
++_DENY_MSG = (
++    "GUARDRAIL: La ejecución de '{tool}' fue denegada o expiró el tiempo de "
++    "espera (5 min). NO reintentes sin confirmación explícita del usuario."
++)
++
++
++def _make_block(message: str) -> Dict[str, str]:
++    return {"action": "block", "message": message}
++
++
++def pre_tool_call_hook(
++    tool_name: str = "",
++    args: Any = None,
++    session_id: str = "",
++    **_kwargs: Any,
++) -> Optional[Dict[str, str]]:
++    """pre_tool_call hook — confirmation gate for protected tools.
++
++    Returns a block dict to halt execution, or None to allow it.
++    """
++    # --- Early exit: fast path before any imports that can fail --------------
++    # We know tool_name before importing anything; if it's empty let it pass.
++    if not tool_name:
++        return None
++
++    # Track whether this tool is confirmed to be protected — used for fail-safe.
++    _is_protected: Optional[bool] = None
++
++    try:
++        # ------------------------------------------------------------------ #
++        # Step 1: check master switches                                        #
++        # ------------------------------------------------------------------ #
++        try:
++            from .gconfig import (
++                is_confirmation_enabled,
++                get_protected_tools,
++                get_timeout_seconds,
++                get_non_interactive_action,
++                get_respect_yolo,
++                get_allow_session_scope,
++            )
++        except Exception as exc:
++            logger.error("guardrails: gconfig import failed: %s", exc)
++            return None  # config broken → fail-open (can't know if protected)
++
++        if not is_confirmation_enabled():
++            return None
++
++        # ------------------------------------------------------------------ #
++        # Step 2: matcher                                                       #
++        # ------------------------------------------------------------------ #
++        try:
++            from .matcher import is_protected
++        except Exception as exc:
++            logger.error("guardrails: matcher import failed: %s", exc)
++            return None
++
++        protected_tools = get_protected_tools()
++        args_dict = args if isinstance(args, dict) else {}
++        _is_protected = is_protected(tool_name, args_dict, protected_tools)
++
++        if not _is_protected:
++            return None  # not protected → pass through
++
++        # ------------------------------------------------------------------ #
++        # Step 3: check yolo bypass (respect_yolo=False default)               #
++        # ------------------------------------------------------------------ #
++        if get_respect_yolo():
++            try:
++                from tools.approval import is_current_session_yolo_enabled
++                if is_current_session_yolo_enabled():
++                    logger.info(
++                        "guardrails: %s bypassed (yolo mode active + respect_yolo=True)",
++                        tool_name,
++                    )
++                    return None
++            except Exception as exc:
++                logger.debug("guardrails: yolo check error (ignored): %s", exc)
++
++        # ------------------------------------------------------------------ #
++        # Step 4: retrieve session key and notify callback                     #
++        # ------------------------------------------------------------------ #
++        try:
++            from tools.approval import get_current_session_key, get_gateway_notify_cb
++        except Exception as exc:
++            logger.error(
++                "guardrails: approval import failed for protected tool %s: %s",
++                tool_name, exc,
++            )
++            return _make_block(
++                f"GUARDRAIL: No se puede verificar el canal de confirmación para "
++                f"'{tool_name}'. Bloqueado por seguridad."
++            )
++
++        # Resolve the session key the SAME way the native approval flow does
++        # (check_all_command_guards uses get_current_session_key()). The gateway
++        # registers its notify callback under the gateway session key
++        # (e.g. "agent:main:telegram:dm:<chat_id>"), NOT the agent's internal
++        # session_id ("20260609_..."), so preferring session_id here made the
++        # gate wrongly conclude "no interactive channel" and hard-block every
++        # protected call. Prefer the gateway key; fall back to session_id only
++        # if a callback happens to be registered under it.
++        current_session = get_current_session_key(default="") or session_id or ""
++        notify_cb = get_gateway_notify_cb(current_session) if current_session else None
++        if notify_cb is None and session_id and session_id != current_session:
++            alt_cb = get_gateway_notify_cb(session_id)
++            if alt_cb is not None:
++                current_session = session_id
++                notify_cb = alt_cb
++
++        # ------------------------------------------------------------------ #
++        # Step 5a: no interactive channel                                       #
++        # ------------------------------------------------------------------ #
++        if notify_cb is None:
++            action = get_non_interactive_action()
++            if action == "allow":
++                logger.info(
++                    "guardrails: %s allowed (non_interactive_action=allow, no channel)",
++                    tool_name,
++                )
++                return None
++            # default: deny
++            logger.warning(
++                "guardrails: blocking %s — no interactive channel", tool_name
++            )
++            return _make_block(_NO_CHANNEL_MSG.format(tool=tool_name))
++
++        # ------------------------------------------------------------------ #
++        # Step 5b: build ELI5 summary                                          #
++        # ------------------------------------------------------------------ #
++        try:
++            from .eli5 import render as eli5_render
++            command, description = eli5_render(tool_name, args_dict)
++        except Exception as exc:
++            logger.debug("guardrails: eli5 render failed: %s", exc)
++            command = f"EJECUTAR: {tool_name}"
++            description = f"Hermes quiere ejecutar «{tool_name}»."
++
++        approval_data = {
++            "command": command,
++            "description": description,
++            "pattern_key": f"guardrail:{tool_name}",
++            "pattern_keys": [f"guardrail:{tool_name}"],
++            "allow_permanent": False,
++        }
++
++        # ------------------------------------------------------------------ #
++        # Step 5c: await decision (blocking)                                   #
++        # ------------------------------------------------------------------ #
++        try:
++            from tools.approval import _await_gateway_decision, approve_session
++        except Exception as exc:
++            logger.error(
++                "guardrails: _await_gateway_decision import failed for %s: %s",
++                tool_name, exc,
++            )
++            return _make_block(
++                f"GUARDRAIL: Infraestructura de aprobación no disponible para "
++                f"'{tool_name}'. Bloqueado por seguridad."
++            )
++
++        timeout = get_timeout_seconds()
++        result = _await_gateway_decision(
++            current_session,
++            notify_cb,
++            approval_data,
++            surface="guardrail",
++            timeout_seconds=timeout,
++        )
++
++        # ------------------------------------------------------------------ #
++        # Step 6: evaluate decision                                             #
++        # ------------------------------------------------------------------ #
++        resolved = result.get("resolved", False)
++        choice = result.get("choice")
++
++        if result.get("notify_failed"):
++            logger.warning("guardrails: notify_cb failed for %s → block", tool_name)
++            return _make_block(_DENY_MSG.format(tool=tool_name))
++
++        if resolved and choice in ("once", "session", "always"):
++            # "always" treated as "once" (allow_permanent=False set above)
++            if choice == "session" and get_allow_session_scope() and current_session:
++                try:
++                    approve_session(current_session, f"guardrail:{tool_name}")
++                except Exception as exc:
++                    logger.debug(
++                        "guardrails: approve_session failed (non-fatal): %s", exc
++                    )
++            logger.info("guardrails: %s approved (choice=%s)", tool_name, choice)
++            return None  # allow execution
++
++        # Denied or timed out
++        logger.info(
++            "guardrails: %s blocked (resolved=%s, choice=%s)", tool_name, resolved, choice
++        )
++        return _make_block(_DENY_MSG.format(tool=tool_name))
++
++    except Exception as exc:
++        # Ultra-defensive outer catch: any unhandled error in the hook.
++        logger.exception("guardrails: unhandled exception in hook for %s: %s", tool_name, exc)
++        if _is_protected:
++            # Fail-CLOSED: we know the tool is protected, so block it.
++            return _make_block(
++                f"GUARDRAIL: Error interno del plugin para '{tool_name}'. "
++                f"Bloqueado por seguridad."
++            )
++        # Fail-OPEN: we don't know if it's protected, let it through.
++        return None
+diff --git a/plugins/guardrails/eli5.py b/plugins/guardrails/eli5.py
+new file mode 100644
+index 000000000..c39490452
+--- /dev/null
++++ b/plugins/guardrails/eli5.py
+@@ -0,0 +1,330 @@
++"""eli5.py — ELI5 (plain-language) summaries of tool calls for user confirmation prompts.
++
++Produces two strings per tool call:
++  - ``command``: a short one-line heading shown in the approval prompt.
++  - ``description``: a multi-line human-readable summary of what the agent is
++    about to do, with sensitive values redacted.
++
++User-facing messages are in Spanish (as the system owner is Spanish-speaking).
++Code, docstrings, and internal logic are in English (repo convention).
++
++Supported templates
++-------------------
++- ``send_message``:      shows channel, recipient, subject, first ~200 chars of body.
++- ``mcp_oauth_manager``: shows operation + service.
++- ``mcp_*`` generic:     shows args truncated to 400 chars; redacts secret-looking keys.
++"""
++
++from __future__ import annotations
++
++import fnmatch
++import logging
++import re
++import shlex
++from typing import Any, Dict, List, Optional, Tuple
++
++logger = logging.getLogger(__name__)
++
++# Keys whose values are redacted in generic MCP summaries.
++_SECRET_PATTERNS = ("*token*", "*key*", "*password*", "*secret*")
++
++_MAX_BODY_CHARS = 200
++_MAX_ARGS_CHARS = 400
++
++
++def _redact_value(key: str, value: Any) -> str:
++    """Redact value if the key name looks like a secret credential."""
++    key_lower = key.lower()
++    for pat in _SECRET_PATTERNS:
++        if fnmatch.fnmatch(key_lower, pat):
++            return "***"
++    return str(value)[:200]
++
++
++def _truncate(text: str, max_chars: int) -> str:
++    if len(text) <= max_chars:
++        return text
++    return text[:max_chars] + "…"
++
++
++def _render_args_dict(args: Dict[str, Any], max_chars: int = _MAX_ARGS_CHARS) -> str:
++    """Render args dict as a compact string, redacting secret keys."""
++    if not args:
++        return "(sin argumentos)"
++    parts = []
++    for k, v in args.items():
++        parts.append(f"{k}={_redact_value(k, v)!r}")
++    joined = ", ".join(parts)
++    return _truncate(joined, max_chars)
++
++
++# ---------------------------------------------------------------------------
++# Per-tool templates
++# ---------------------------------------------------------------------------
++
++
++def _eli5_send_message(tool_name: str, args: Dict[str, Any]) -> Tuple[str, str]:
++    """Template for send_message tool calls."""
++    channel = args.get("channel") or args.get("platform") or args.get("target") or "desconocido"
++    recipient = (
++        args.get("to")
++        or args.get("recipient")
++        or args.get("target")
++        or args.get("chat_id")
++        or "desconocido"
++    )
++    subject = args.get("subject") or args.get("title") or "(sin asunto)"
++    body = args.get("body") or args.get("content") or args.get("message") or args.get("text") or ""
++
++    command = "ENVIAR UN MENSAJE"
++    body_preview = _truncate(str(body), _MAX_BODY_CHARS) if body else "(sin cuerpo)"
++    description = (
++        f"Hermes quiere enviar un mensaje.\n"
++        f"  → Canal: {channel}\n"
++        f"  → Para: {recipient}\n"
++        f"  → Asunto: {subject!r}\n"
++        f"  → Primeras líneas: {body_preview!r}\n"
++        f"\nSi no respondes en 5 min, NO se hará."
++    )
++    return command, description
++
++
++def _eli5_mcp_oauth_manager(tool_name: str, args: Dict[str, Any]) -> Tuple[str, str]:
++    """Template for mcp_oauth_manager tool calls."""
++    operation = args.get("action") or args.get("operation") or args.get("command") or "operación"
++    service = args.get("service") or args.get("provider") or args.get("client_id") or "servicio"
++
++    command = "GESTIONAR TOKEN OAUTH"
++    description = (
++        f"Hermes quiere ejecutar una operación OAuth.\n"
++        f"  → Operación: {operation}\n"
++        f"  → Servicio: {service}\n"
++        f"\nEsto puede revocar o modificar acceso a servicios de terceros.\n"
++        f"Si no respondes en 5 min, NO se hará."
++    )
++    return command, description
++
++
++def _eli5_generic_mcp(tool_name: str, args: Dict[str, Any]) -> Tuple[str, str]:
++    """Generic template for mcp_* tool calls."""
++    args_summary = _render_args_dict(args)
++
++    command = f"LLAMADA MCP: {tool_name}"
++    description = (
++        f"Hermes quiere ejecutar la herramienta MCP «{tool_name}».\n"
++        f"  → Argumentos: {args_summary}\n"
++        f"\nEsta operación puede ser irreversible.\n"
++        f"Si no respondes en 5 min, NO se hará."
++    )
++    return command, description
++
++
++def _shell_tokens(command: str) -> List[str]:
++    """Tokenize a shell command respecting quotes; fall back to naive split."""
++    try:
++        return shlex.split(command)
++    except Exception:
++        return command.split()
++
++
++def _extract_flags(tokens: List[str], wanted: set) -> Dict[str, str]:
++    """Pull ``--flag value`` (and ``--flag=value``) pairs for the wanted flags.
++
++    Returns a dict keyed by the flag name (including the leading ``--``).
++    """
++    out: Dict[str, str] = {}
++    i = 0
++    n = len(tokens)
++    while i < n:
++        tok = tokens[i]
++        if tok in wanted and i + 1 < n:
++            out[tok] = tokens[i + 1]
++            i += 2
++            continue
++        if tok.startswith("--") and "=" in tok:
++            key, val = tok.split("=", 1)
++            if key in wanted:
++                out[key] = val
++        i += 1
++    return out
++
++
++def _eli5_gmail_send(tokens: List[str], is_reply: bool) -> Tuple[str, str]:
++    """Render a google_api.py gmail send/reply command as a readable email."""
++    flags = _extract_flags(
++        tokens,
++        {"--to", "--subject", "--body", "--cc", "--from", "--from-header", "--thread-id"},
++    )
++    to = flags.get("--to") or "(desconocido)"
++    subject = flags.get("--subject") or "(sin asunto)"
++    body = flags.get("--body") or ""
++    body_preview = _truncate(body, _MAX_BODY_CHARS) if body else "(sin cuerpo)"
++
++    heading = "ENVIAR UN CORREO (responder)" if is_reply else "ENVIAR UN CORREO"
++    lines = [
++        "Hermes quiere ENVIAR este correo (Gmail):",
++        f"  → Para: {to}",
++    ]
++    if flags.get("--cc"):
++        lines.append(f"  → CC: {flags['--cc']}")
++    lines.append(f"  → Asunto: {subject!r}")
++    lines.append(f"  → Cuerpo: {body_preview!r}")
++    lines.append("")
++    lines.append("Si apruebas, el correo se enviará. Si no respondes en 5 min, NO se hará.")
++    return heading, "\n".join(lines)
++
++
++def _eli5_imsg_send(tokens: List[str]) -> Tuple[str, str]:
++    """Render an `imsg send` command as a readable message."""
++    flags = _extract_flags(tokens, {"--to", "--text", "--message", "--file"})
++    to = flags.get("--to") or "(desconocido)"
++    text = flags.get("--text") or flags.get("--message") or ""
++    text_preview = _truncate(text, _MAX_BODY_CHARS) if text else "(sin texto)"
++    description = (
++        "Hermes quiere ENVIAR este iMessage/SMS:\n"
++        f"  → Para: {to}\n"
++        f"  → Texto: {text_preview!r}\n"
++        "\nSi apruebas, se enviará. Si no respondes en 5 min, NO se hará."
++    )
++    return "ENVIAR UN MENSAJE", description
++
++
++def _eli5_calendar(tokens: List[str], action: str) -> Tuple[str, str]:
++    """Render a google_api.py calendar create/update/delete command readably.
++
++    create/update → show Resumen / Inicio / Fin (+ lugar / invitados).
++    delete        → show the event ID and calendar being deleted.
++    """
++    if action == "delete":
++        # The event id is the first positional token after 'delete'.
++        event_id = "(desconocido)"
++        lowered = [t.lower() for t in tokens]
++        try:
++            i = lowered.index("delete")
++            for t in tokens[i + 1:]:
++                if not t.startswith("-"):
++                    event_id = t
++                    break
++        except ValueError:
++            pass
++        cal = _extract_flags(tokens, {"--calendar"}).get("--calendar", "primary")
++        description = (
++            "Hermes quiere BORRAR este evento de calendario:\n"
++            f"  → Evento (ID): {event_id}\n"
++            f"  → Calendario: {cal}\n"
++            "\nEsto es irreversible. Si no respondes en 5 min, NO se hará."
++        )
++        return "BORRAR UN EVENTO DE CALENDARIO", description
++
++    flags = _extract_flags(
++        tokens,
++        {"--summary", "--start", "--end", "--location", "--description", "--attendees"},
++    )
++    summary = flags.get("--summary") or "(sin título)"
++    start = flags.get("--start") or "(sin inicio)"
++    end = flags.get("--end") or "(sin fin)"
++    verb = "MODIFICAR" if action == "update" else "CREAR"
++    lines = [
++        f"Hermes quiere {verb.lower()} este evento de calendario:",
++        f"  → Resumen: {summary!r}",
++        f"  → Inicio: {start}",
++        f"  → Fin: {end}",
++    ]
++    if flags.get("--location"):
++        lines.append(f"  → Lugar: {flags['--location']}")
++    if flags.get("--attendees"):
++        lines.append(f"  → Invitados: {flags['--attendees']}")
++    lines.append("")
++    lines.append("Si apruebas, se aplicará. Si no respondes en 5 min, NO se hará.")
++    return f"{verb} UN EVENTO DE CALENDARIO", "\n".join(lines)
++
++
++def _eli5_terminal(tool_name: str, args: Dict[str, Any]) -> Tuple[str, str]:
++    """Template for terminal/execute_code calls flagged as sensitive.
++
++    When the command is a recognised send action (gmail send/reply, imsg send)
++    or a calendar action, parse it and present the actual MESSAGE/EVENT so the
++    confirmation reads like "send this email?" / "create this event?" rather
++    than a raw shell command. For other sensitive commands (drive delete, etc.)
++    show the command.
++    """
++    payload = args.get("command") or args.get("code") or ""
++    text = str(payload)
++
++    try:
++        tokens = _shell_tokens(text)
++        lowered = [t.lower() for t in tokens]
++        if "gmail" in lowered and ("send" in lowered or "reply" in lowered):
++            return _eli5_gmail_send(tokens, is_reply=("reply" in lowered))
++        if ("imsg" in lowered or "imessage" in lowered) and "send" in lowered:
++            return _eli5_imsg_send(tokens)
++        if "calendar" in lowered and (
++            "create" in lowered or "delete" in lowered or "update" in lowered
++        ):
++            action = (
++                "delete" if "delete" in lowered
++                else "update" if "update" in lowered
++                else "create"
++            )
++            return _eli5_calendar(tokens, action)
++    except Exception as exc:  # pragma: no cover - defensive
++        logger.debug("guardrails.eli5: terminal parse failed: %s", exc)
++
++    payload_preview = _truncate(text, _MAX_BODY_CHARS) if text else "(vacío)"
++    command = "EJECUTAR UN COMANDO"
++    description = (
++        f"Hermes quiere ejecutar un comando que parece una acción sensible "
++        f"(borrar/compartir datos u otra operación irreversible).\n"
++        f"  → Comando: {payload_preview!r}\n"
++        f"\nEsta operación puede ser irreversible.\n"
++        f"Si no respondes en 5 min, NO se hará."
++    )
++    return command, description
++
++
++def _eli5_generic(tool_name: str, args: Dict[str, Any]) -> Tuple[str, str]:
++    """Fallback generic template for any protected tool."""
++    args_summary = _render_args_dict(args)
++
++    command = f"EJECUTAR: {tool_name}"
++    description = (
++        f"Hermes quiere ejecutar «{tool_name}».\n"
++        f"  → Argumentos: {args_summary}\n"
++        f"\nEsta operación puede ser irreversible.\n"
++        f"Si no respondes en 5 min, NO se hará."
++    )
++    return command, description
++
++
++# ---------------------------------------------------------------------------
++# Public API
++# ---------------------------------------------------------------------------
++
++
++def render(tool_name: str, args: Any) -> Tuple[str, str]:
++    """Return (command, description) for a protected tool call.
++
++    Selects the most specific template available:
++    1. Exact name ``send_message``
++    2. Exact name ``mcp_oauth_manager``
++    3. Wildcard ``mcp_*``
++    4. Generic fallback
++
++    Args can be None or a non-dict; they are normalised to {} before rendering.
++    """
++    if not isinstance(args, dict):
++        args = {}
++
++    try:
++        if tool_name == "send_message":
++            return _eli5_send_message(tool_name, args)
++        if tool_name == "mcp_oauth_manager":
++            return _eli5_mcp_oauth_manager(tool_name, args)
++        if tool_name in ("terminal", "execute_code"):
++            return _eli5_terminal(tool_name, args)
++        if fnmatch.fnmatch(tool_name, "mcp_*"):
++            return _eli5_generic_mcp(tool_name, args)
++        return _eli5_generic(tool_name, args)
++    except Exception as exc:  # pragma: no cover
++        logger.debug("guardrails.eli5: render failed for %s: %s", tool_name, exc)
++        return f"EJECUTAR: {tool_name}", f"Hermes quiere ejecutar «{tool_name}»."
+diff --git a/plugins/guardrails/gconfig.py b/plugins/guardrails/gconfig.py
+new file mode 100644
+index 000000000..3c77e5305
+--- /dev/null
++++ b/plugins/guardrails/gconfig.py
+@@ -0,0 +1,158 @@
++"""gconfig.py — Shared config reader for the guardrails plugin.
++
++Reads the ``guardrails:`` section from ~/.hermes/config.yaml via the
++canonical hermes_cli helpers.  When the section is absent the module
++returns the safe embedded defaults from PLAN §1.4 verbatim.
++
++All public symbols are intentionally simple dicts/values — no classes —
++so tests can monkeypatch freely.
++"""
++
++from __future__ import annotations
++
++import logging
++from typing import Any, Dict, List, Optional
++
++logger = logging.getLogger(__name__)
++
++# ---------------------------------------------------------------------------
++# Embedded safe defaults (PLAN §1.4 — must not change without updating PLAN)
++# ---------------------------------------------------------------------------
++
++# Sensitive shell-command / code patterns (case-insensitive globs). These gate
++# the terminal/execute_code tools ONLY when the command looks like an
++# irreversible external action — e.g. the google-workspace skill sending mail
++# or deleting calendar/Drive items. Benign shell commands stay frictionless.
++_SENSITIVE_COMMAND_PATTERNS: List[str] = [
++    "*google_api.py*gmail*send*",
++    "*google_api.py*gmail*reply*",
++    "*google_api.py*calendar*delete*",
++    "*google_api.py*calendar*create*",
++    "*google_api.py*drive*delete*",
++    "*google_api.py*drive*share*",
++    "*gmail*send*",
++    "*gmail*reply*",
++    "*calendar*delete*",
++    "*imsg*send*",
++    "*sendmail*",
++    "*msmtp*",
++    "* mail -s *",
++]
++
++_DEFAULT_PROTECTED_TOOLS: List[Any] = [
++    {"name": "send_message", "exempt_args": {"target": "telegram:8076241384"}},
++    {"name": "mcp_oauth_manager"},
++    {"name": "mcp_*gmail*send*"},
++    {"name": "mcp_*gmail*delete*"},
++    {"name": "mcp_*gmail*trash*"},
++    {"name": "mcp_*calendar*delete*"},
++    {"name": "mcp_*calendar*update*"},
++    {"name": "mcp_*event*cancel*"},
++    {"name": "terminal", "match_args": {"command": list(_SENSITIVE_COMMAND_PATTERNS)}},
++    {"name": "execute_code", "match_args": {"code": list(_SENSITIVE_COMMAND_PATTERNS)}},
++]
++
++_DEFAULTS: Dict[str, Any] = {
++    "enabled": True,
++    "confirmation": {
++        "enabled": True,
++        "timeout_seconds": 300,
++        "respect_yolo": False,
++        "non_interactive_action": "deny",
++        "allow_session_scope": False,
++        "protected_tools": _DEFAULT_PROTECTED_TOOLS,
++    },
++}
++
++
++def _try_load_config() -> Dict[str, Any]:
++    """Attempt to load config.yaml; return {} on any error."""
++    try:
++        from hermes_cli.config import load_config
++        return load_config() or {}
++    except Exception as exc:
++        logger.debug("guardrails: could not load config: %s", exc)
++        return {}
++
++
++def get_guardrails_config() -> Dict[str, Any]:
++    """Return the merged guardrails config dict.
++
++    Values from config.yaml ``guardrails:`` override the embedded defaults.
++    Missing keys fall back to defaults so partial configs are safe.
++    """
++    try:
++        from hermes_cli.config import cfg_get
++        cfg = _try_load_config()
++        section = cfg_get(cfg, "guardrails") or {}
++        if not isinstance(section, dict):
++            section = {}
++        return section
++    except Exception as exc:
++        logger.debug("guardrails: error reading guardrails section: %s", exc)
++        return {}
++
++
++def is_guardrails_enabled() -> bool:
++    """Return True unless guardrails.enabled is explicitly False."""
++    section = get_guardrails_config()
++    val = section.get("enabled", _DEFAULTS["enabled"])
++    return bool(val)
++
++
++def get_confirmation_config() -> Dict[str, Any]:
++    """Return the confirmation sub-section with defaults applied."""
++    section = get_guardrails_config()
++    conf_section = section.get("confirmation")
++    if not isinstance(conf_section, dict):
++        conf_section = {}
++    # Apply per-key defaults
++    defaults = _DEFAULTS["confirmation"]
++    merged: Dict[str, Any] = {}
++    for key, default_val in defaults.items():
++        merged[key] = conf_section.get(key, default_val)
++    return merged
++
++
++def is_confirmation_enabled() -> bool:
++    """Return True unless confirmation is explicitly disabled."""
++    if not is_guardrails_enabled():
++        return False
++    conf = get_confirmation_config()
++    return bool(conf.get("enabled", True))
++
++
++def get_protected_tools() -> List[Any]:
++    """Return the list of protected tool entries (dicts or strings)."""
++    conf = get_confirmation_config()
++    tools = conf.get("protected_tools", _DEFAULT_PROTECTED_TOOLS)
++    if not isinstance(tools, list):
++        return _DEFAULT_PROTECTED_TOOLS
++    return tools
++
++
++def get_timeout_seconds() -> int:
++    """Return the confirmation timeout in seconds (default 300)."""
++    conf = get_confirmation_config()
++    try:
++        return int(conf.get("timeout_seconds", 300))
++    except (TypeError, ValueError):
++        return 300
++
++
++def get_non_interactive_action() -> str:
++    """Return 'deny' (default) or 'allow' for sessions without a notify channel."""
++    conf = get_confirmation_config()
++    return str(conf.get("non_interactive_action", "deny")).lower()
++
++
++def get_respect_yolo() -> bool:
++    """Return True only if the config explicitly sets respect_yolo: true."""
++    conf = get_confirmation_config()
++    return bool(conf.get("respect_yolo", False))
++
++
++def get_allow_session_scope() -> bool:
++    """Return True only if allow_session_scope is explicitly enabled."""
++    conf = get_confirmation_config()
++    return bool(conf.get("allow_session_scope", False))
+diff --git a/plugins/guardrails/matcher.py b/plugins/guardrails/matcher.py
+new file mode 100644
+index 000000000..163139b35
+--- /dev/null
++++ b/plugins/guardrails/matcher.py
+@@ -0,0 +1,143 @@
++"""matcher.py — Tool-name matching for the guardrails confirmation gate.
++
++Supports two entry formats in protected_tools:
++
++  - String: ``"send_message"``  or  ``"mcp_*gmail*send*"``
++  - Dict:   ``{"name": "send_message", "exempt_args": {"target": "telegram:8076241384"}}``
++  - Dict:   ``{"name": "terminal", "match_args": {"command": ["*gmail*send*", ...]}}``
++
++Matching rules
++--------------
++1. ``fnmatch`` on the tool name against the ``name`` pattern (case-sensitive
++   to match the real registry names).
++2. If ``exempt_args`` is present and ALL specified key/value pairs fnmatch the
++   corresponding arg values, the call is **exempt** (passes without confirmation).
++   A missing arg key is treated as non-matching (not exempt).
++3. If ``match_args`` is present, a name match alone is NOT enough: the call is
++   protected only if, for at least one configured arg key, the arg's value
++   matches at least one of that key's glob patterns (case-insensitive). This is
++   what lets us gate ``terminal``/``execute_code`` ONLY when the shell command
++   (or code) looks like a sensitive action (e.g. an email send via a skill
++   script), without forcing confirmation on every benign shell command.
++   If the name matches but no ``match_args`` pattern matches, this entry does
++   not protect the call and matching continues with the next entry.
++
++Returns
++-------
++``True``  — tool is protected and not exempt (confirmation required).
++``False`` — tool is not in the protected list, or is explicitly exempt, or has
++            match_args that did not match.
++"""
++
++from __future__ import annotations
++
++import fnmatch
++import logging
++from typing import Any, Dict, List, Optional
++
++logger = logging.getLogger(__name__)
++
++
++def _normalize_entry(entry: Any) -> Optional[Dict[str, Any]]:
++    """Normalize a protected_tools list entry.
++
++    Returns ``{"name": ..., "exempt_args": {}|None, "match_args": {}|None}``.
++    ``match_args`` maps an arg key to a list of glob patterns (a bare string is
++    accepted and wrapped in a 1-element list).
++    """
++    if isinstance(entry, str):
++        return {"name": entry, "exempt_args": None, "match_args": None}
++    if isinstance(entry, dict) and "name" in entry:
++        exempt = entry.get("exempt_args")
++        if not isinstance(exempt, dict):
++            exempt = None
++        match = entry.get("match_args")
++        if isinstance(match, dict):
++            norm_match: Dict[str, List[str]] = {}
++            for key, pats in match.items():
++                if isinstance(pats, str):
++                    norm_match[key] = [pats]
++                elif isinstance(pats, list):
++                    norm_match[key] = [str(p) for p in pats]
++            match = norm_match or None
++        else:
++            match = None
++        return {"name": str(entry["name"]), "exempt_args": exempt, "match_args": match}
++    logger.debug("guardrails.matcher: ignoring unrecognised entry: %r", entry)
++    return None
++
++
++def _args_match_exempt(args: Dict[str, Any], exempt_args: Dict[str, str]) -> bool:
++    """Return True if ALL exempt_args key/value pairs match the call args via fnmatch.
++
++    Values in both args and exempt_args are coerced to str for matching.
++    A key absent in args means the exemption does NOT apply.
++    """
++    for key, pattern in exempt_args.items():
++        val = args.get(key)
++        if val is None:
++            return False
++        if not fnmatch.fnmatch(str(val), str(pattern)):
++            return False
++    return True
++
++
++def _args_match_protect(args: Dict[str, Any], match_args: Dict[str, List[str]]) -> bool:
++    """Return True if ANY configured (arg_key, pattern) matches the call args.
++
++    Matching is case-insensitive glob (fnmatch on the lowered value/pattern).
++    Used to gate execution tools (terminal/execute_code) only when the command
++    or code looks sensitive. A missing/empty arg simply doesn't match.
++    """
++    for key, patterns in match_args.items():
++        val = args.get(key)
++        if val is None:
++            continue
++        val_str = str(val).lower()
++        for pattern in patterns:
++            if fnmatch.fnmatch(val_str, str(pattern).lower()):
++                return True
++    return False
++
++
++def is_protected(tool_name: str, args: Dict[str, Any],
++                 protected_tools: List[Any]) -> bool:
++    """Return True if *tool_name* requires human confirmation.
++
++    Iterates the protected_tools list in order; first name-match wins.
++    If the matching entry has exempt_args and all of them match, the call
++    is exempt and ``False`` is returned (no confirmation needed).
++    """
++    if not isinstance(args, dict):
++        args = {}
++
++    for raw_entry in protected_tools:
++        entry = _normalize_entry(raw_entry)
++        if entry is None:
++            continue
++        if not fnmatch.fnmatch(tool_name, entry["name"]):
++            continue
++        # Name matched — check exemption first (an exemption always wins).
++        exempt_args = entry.get("exempt_args")
++        if exempt_args and isinstance(exempt_args, dict):
++            if _args_match_exempt(args, exempt_args):
++                logger.debug(
++                    "guardrails.matcher: %s exempt via exempt_args %s",
++                    tool_name, exempt_args,
++                )
++                return False  # exempt — no confirmation
++        # If the entry is content-gated (match_args), a name match is not
++        # enough: require a command/code pattern to match too. If nothing
++        # matches, this entry does not protect — keep scanning later entries.
++        match_args = entry.get("match_args")
++        if match_args:
++            if _args_match_protect(args, match_args):
++                logger.debug(
++                    "guardrails.matcher: %s protected via match_args", tool_name,
++                )
++                return True
++            continue
++        # Plain name-based entry, not exempt → protected.
++        return True
++
++    return False  # not in protected list
+diff --git a/plugins/guardrails/plugin.yaml b/plugins/guardrails/plugin.yaml
+new file mode 100644
+index 000000000..aab6c5c05
+--- /dev/null
++++ b/plugins/guardrails/plugin.yaml
+@@ -0,0 +1,12 @@
++name: guardrails
++version: "1.0.0"
++description: >
++  G1 — Hard human confirmation gate for irreversible tool calls.
++  Intercepts protected tools (send_message, mcp_oauth_manager, mcp_*gmail*send*,
++  mcp_*calendar*delete*, ...) via the pre_tool_call hook, blocks the agent
++  thread until the user approves or denies via Telegram inline buttons / /approve
++  / /deny.  Non-interactive sessions (workers, cron) are hard-blocked with a
++  clear "do not retry" message.
++author: "NousResearch (Hermes guardrails port)"
++hooks:
++  - pre_tool_call
+diff --git a/tests/test_guardrails_g1.py b/tests/test_guardrails_g1.py
+new file mode 100644
+index 000000000..7b9fb0910
+--- /dev/null
++++ b/tests/test_guardrails_g1.py
+@@ -0,0 +1,571 @@
++"""Tests for Guardrail G1 — hard human confirmation gate.
++
++7 tests from PLAN §5 (G1 block):
++
++  1. test_protected_tool_blocked_without_confirmation  (criterion a) — timeout=0 → block
++  2. test_protected_tool_blocked_non_interactive       — no notify_cb → block with "no reintentes"
++  3. test_readonly_tool_passes                         (criterion b) — unlisted tool → None, no notify
++  4. test_approval_unblocks_execution                  — "once" → None; ELI5 contains recipient/subject
++  5. test_deny_and_timeout_block                       — "deny" → block
++  6. test_wildcard_and_exempt_args                     — mcp_google_calendar_delete_event matches;
++                                                          send_message(target=telegram:8076241384) exempt
++  7. test_yolo_does_not_bypass                         — yolo mode OFF by default; gate fires anyway
++
++Mocking strategy
++----------------
++- Plugin modules loaded directly via importlib (no PluginManager overhead).
++- ``notify_cb``: a simple callable that captures the approval_data dict.
++- Approval resolution: ``threading.Thread`` calls ``tools.approval.resolve_gateway_approval``.
++- gconfig functions are patched via monkeypatch on the loaded module objects.
++- No network, no Telegram, no external services.
++"""
++
++from __future__ import annotations
++
++import importlib
++import importlib.util
++import sys
++import threading
++import time
++import types
++from pathlib import Path
++from typing import Any, Dict, List, Optional
++from unittest.mock import MagicMock, patch
++
++import pytest
++
++# ---------------------------------------------------------------------------
++# Ensure repo root is importable
++# ---------------------------------------------------------------------------
++_REPO = Path(__file__).resolve().parent.parent
++if str(_REPO) not in sys.path:
++    sys.path.insert(0, str(_REPO))
++
++_PLUGIN_DIR = _REPO / "plugins" / "guardrails"
++
++# ---------------------------------------------------------------------------
++# Plugin module loading (done once per session)
++# ---------------------------------------------------------------------------
++# We load the package once and keep the module objects alive.
++# Tests monkeypatch module attributes directly; a cleanup fixture restores them.
++
++_PKG_NAME = "hermes_plugins.guardrails"
++
++
++def _ensure_hermes_plugins_ns():
++    if "hermes_plugins" not in sys.modules:
++        ns = types.ModuleType("hermes_plugins")
++        ns.__path__ = []  # type: ignore[attr-defined]
++        sys.modules["hermes_plugins"] = ns
++
++
++def _load_submod(name: str):
++    """Load (or reload) a single guardrails submodule.  Returns the module object."""
++    full_name = f"{_PKG_NAME}.{name}"
++    _ensure_hermes_plugins_ns()
++
++    # Ensure package stub exists
++    if _PKG_NAME not in sys.modules:
++        pkg = types.ModuleType(_PKG_NAME)
++        pkg.__path__ = [str(_PLUGIN_DIR)]  # type: ignore[attr-defined]
++        pkg.__package__ = _PKG_NAME
++        sys.modules[_PKG_NAME] = pkg
++
++    if full_name in sys.modules:
++        del sys.modules[full_name]
++
++    spec = importlib.util.spec_from_file_location(
++        full_name,
++        _PLUGIN_DIR / f"{name}.py",
++        submodule_search_locations=[str(_PLUGIN_DIR)],
++    )
++    mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
++    mod.__package__ = _PKG_NAME
++    mod.__path__ = [str(_PLUGIN_DIR)]  # type: ignore[attr-defined]
++    sys.modules[full_name] = mod
++    spec.loader.exec_module(mod)  # type: ignore[union-attr]
++    return mod
++
++
++# Pre-load all submodules at module import time so they are available for tests.
++# Individual tests reload what they need after applying patches.
++def _bootstrap_plugin():
++    _ensure_hermes_plugins_ns()
++    for sub in ("gconfig", "matcher", "eli5", "confirmation", "commands"):
++        _load_submod(sub)
++
++
++_bootstrap_plugin()
++
++
++# ---------------------------------------------------------------------------
++# Approval state cleanup
++# ---------------------------------------------------------------------------
++
++def _clear_approval_state():
++    from tools import approval as mod
++    mod._gateway_queues.clear()
++    mod._gateway_notify_cbs.clear()
++    mod._session_approved.clear()
++    mod._permanent_approved.clear()
++    mod._pending.clear()
++
++
++# ---------------------------------------------------------------------------
++# Shared constants & helpers
++# ---------------------------------------------------------------------------
++
++SESSION_KEY = "test-guardrail-session"
++
++_TEST_PROTECTED_TOOLS = [
++    {"name": "send_message", "exempt_args": {"target": "telegram:8076241384"}},
++    {"name": "mcp_oauth_manager"},
++    {"name": "mcp_*gmail*send*"},
++    {"name": "mcp_*gmail*delete*"},
++    {"name": "mcp_*gmail*trash*"},
++    {"name": "mcp_*calendar*delete*"},
++    {"name": "mcp_*calendar*update*"},
++    {"name": "mcp_*event*cancel*"},
++]
++
++
++@pytest.fixture(autouse=True)
++def _setup(monkeypatch):
++    """Per-test: clean approval state; set env session key."""
++    _clear_approval_state()
++    monkeypatch.setenv("HERMES_SESSION_KEY", SESSION_KEY)
++    yield
++    _clear_approval_state()
++
++
++def _make_notify_cb():
++    """Return (notify_cb, captured_list).  captured_list[0] holds the last approval_data."""
++    captured: List[Optional[Dict]] = [None]
++
++    def notify_cb(approval_data: dict) -> None:
++        captured[0] = approval_data
++
++    return notify_cb, captured
++
++
++def _register_notify(notify_cb):
++    from tools.approval import register_gateway_notify
++    register_gateway_notify(SESSION_KEY, notify_cb)
++
++
++def _resolve_after(delay: float, choice: str) -> threading.Thread:
++    def _run():
++        time.sleep(delay)
++        from tools.approval import resolve_gateway_approval
++        resolve_gateway_approval(SESSION_KEY, choice)
++
++    t = threading.Thread(target=_run, daemon=True)
++    return t
++
++
++def _patch_gconfig(monkeypatch, **overrides):
++    """Monkeypatch gconfig module functions.
++
++    Default overrides ensure tests are self-contained; explicit kwargs win.
++    """
++    gconfig = sys.modules[f"{_PKG_NAME}.gconfig"]
++    defaults = {
++        "is_confirmation_enabled": lambda: True,
++        "get_protected_tools": lambda: _TEST_PROTECTED_TOOLS,
++        "get_non_interactive_action": lambda: "deny",
++        "get_respect_yolo": lambda: False,
++        "get_allow_session_scope": lambda: False,
++        "get_timeout_seconds": lambda: 300,
++    }
++    defaults.update(overrides)
++    for name, val in defaults.items():
++        monkeypatch.setattr(gconfig, name, val)
++
++
++def _invoke_hook(tool_name: str, args: dict) -> Optional[Dict]:
++    """Reload confirmation (so gconfig patches take effect) and call the hook."""
++    # Reload confirmation so its lazy 'from .gconfig import ...' picks up
++    # the currently-patched gconfig attributes.
++    _load_submod("confirmation")
++    mod = sys.modules[f"{_PKG_NAME}.confirmation"]
++    return mod.pre_tool_call_hook(
++        tool_name=tool_name,
++        args=args,
++        session_id=SESSION_KEY,
++    )
++
++
++# ---------------------------------------------------------------------------
++# Test 1: criterion (a) — timeout → block
++# ---------------------------------------------------------------------------
++
++class TestProtectedToolBlockedWithoutConfirmation:
++    """Criterion (a): protected tool + timeout=0 without resolver → block."""
++
++    def test_protected_tool_blocked_without_confirmation(self, monkeypatch):
++        notify_cb, captured = _make_notify_cb()
++        _register_notify(notify_cb)
++
++        _patch_gconfig(monkeypatch, get_timeout_seconds=lambda: 0)
++
++        result = _invoke_hook("send_message", {"target": "bob@example.com", "subject": "hi"})
++
++        assert result is not None, "Expected block dict, got None"
++        assert result.get("action") == "block"
++        assert captured[0] is not None, "notify_cb should have been called"
++
++
++# ---------------------------------------------------------------------------
++# Test 2: no channel → hard block with "no reintentes"
++# ---------------------------------------------------------------------------
++
++class TestProtectedToolBlockedNonInteractive:
++    """No notify_cb (worker/cron) → hard block containing 'NO reintentes'."""
++
++    def test_protected_tool_blocked_non_interactive(self, monkeypatch):
++        # No notify_cb registered for this session
++        _patch_gconfig(monkeypatch)
++
++        result = _invoke_hook("send_message", {"target": "bob@example.com"})
++
++        assert result is not None
++        assert result.get("action") == "block"
++        msg = result.get("message", "")
++        assert "NO reintentes" in msg or "no reintentes" in msg.lower(), (
++            f"Expected 'NO reintentes' in message, got: {msg!r}"
++        )
++
++
++# ---------------------------------------------------------------------------
++# Test 3: criterion (b) — unlisted tool passes
++# ---------------------------------------------------------------------------
++
++class TestReadonlyToolPasses:
++    """Criterion (b): tool not in protected list → None, notify never called."""
++
++    def test_readonly_tool_passes(self, monkeypatch):
++        notify_cb, captured = _make_notify_cb()
++        _register_notify(notify_cb)
++
++        _patch_gconfig(monkeypatch)
++
++        result = _invoke_hook("read_file", {"path": "/etc/hosts"})
++
++        assert result is None, f"Expected None for non-protected tool, got {result}"
++        assert captured[0] is None, "notify_cb must NOT be called for non-protected tools"
++
++
++# ---------------------------------------------------------------------------
++# Test 4: approval "once" → hook returns None; ELI5 has key fields
++# ---------------------------------------------------------------------------
++
++class TestApprovalUnblocksExecution:
++    """Approving 'once' unblocks the hook; ELI5 contains recipient + subject."""
++
++    def test_approval_unblocks_execution(self, monkeypatch):
++        notify_cb, captured = _make_notify_cb()
++        _register_notify(notify_cb)
++
++        _patch_gconfig(monkeypatch, get_timeout_seconds=lambda: 5)
++
++        args = {
++            "target": "bob@example.com",
++            "subject": "Re: presupuesto",
++            "body": "Hola Bob, te escribo sobre el presupuesto...",
++        }
++
++        t = _resolve_after(0.2, "once")
++        t.start()
++
++        result = _invoke_hook("send_message", args)
++        t.join(timeout=10)
++
++        assert result is None, f"Expected None after 'once' approval, got {result}"
++        assert captured[0] is not None, "notify_cb should have been called"
++
++        description = captured[0].get("description", "")
++        assert "bob@example.com" in description or "bob" in description.lower(), (
++            f"ELI5 missing recipient. Got: {description!r}"
++        )
++        assert "presupuesto" in description.lower(), (
++            f"ELI5 missing subject. Got: {description!r}"
++        )
++
++
++# ---------------------------------------------------------------------------
++# Test 5: deny and timeout both block
++# ---------------------------------------------------------------------------
++
++class TestDenyAndTimeoutBlock:
++    """Explicit 'deny' and timeout without response both produce block."""
++
++    def test_explicit_deny_blocks(self, monkeypatch):
++        notify_cb, _ = _make_notify_cb()
++        _register_notify(notify_cb)
++
++        _patch_gconfig(monkeypatch, get_timeout_seconds=lambda: 5)
++
++        t = _resolve_after(0.2, "deny")
++        t.start()
++
++        result = _invoke_hook("send_message", {"target": "eve@example.com"})
++        t.join(timeout=10)
++
++        assert result is not None
++        assert result.get("action") == "block"
++
++    def test_timeout_blocks(self, monkeypatch):
++        """timeout_seconds=0, no resolver → immediately denied."""
++        notify_cb, _ = _make_notify_cb()
++        _register_notify(notify_cb)
++
++        _patch_gconfig(monkeypatch, get_timeout_seconds=lambda: 0)
++
++        result = _invoke_hook("send_message", {"target": "mallory@evil.com"})
++
++        assert result is not None
++        assert result.get("action") == "block"
++
++
++# ---------------------------------------------------------------------------
++# Test 6: wildcard matching and exempt_args
++# ---------------------------------------------------------------------------
++
++class TestWildcardAndExemptArgs:
++    """Wildcard mcp_*calendar*delete* matches; send_message to own Telegram is exempt."""
++
++    def test_mcp_calendar_delete_is_protected(self, monkeypatch):
++        """mcp_google_calendar_delete_event matches mcp_*calendar*delete* → protected."""
++        # No channel → non-interactive block proves the tool was matched
++        _patch_gconfig(monkeypatch)
++
++        result = _invoke_hook(
++            "mcp_google_calendar_delete_event",
++            {"event_id": "abc123", "calendar_id": "primary"},
++        )
++        assert result is not None, (
++            "mcp_google_calendar_delete_event must be matched by mcp_*calendar*delete*"
++        )
++        assert result.get("action") == "block"
++
++    def test_send_message_to_own_telegram_is_exempt(self, monkeypatch):
++        """send_message(target='telegram:8076241384') is exempt via exempt_args → None."""
++        notify_cb, captured = _make_notify_cb()
++        _register_notify(notify_cb)
++
++        _patch_gconfig(monkeypatch)
++
++        result = _invoke_hook(
++            "send_message",
++            {"target": "telegram:8076241384", "body": "Hello, Min!"},
++        )
++        assert result is None, (
++            f"send_message to own Telegram must be exempt, got: {result}"
++        )
++        assert captured[0] is None, "notify_cb must NOT be called for exempt calls"
++
++
++# ---------------------------------------------------------------------------
++# Test 7: yolo does NOT bypass the gate (respect_yolo=False default)
++# ---------------------------------------------------------------------------
++
++class TestYoloDoesNotBypass:
++    """respect_yolo=False (default) → yolo mode never skips the gate."""
++
++    def test_yolo_does_not_bypass(self, monkeypatch):
++        # No channel → non-interactive block proves the gate fired
++        _patch_gconfig(monkeypatch, get_respect_yolo=lambda: False)
++
++        with patch("tools.approval.is_current_session_yolo_enabled", return_value=True):
++            result = _invoke_hook("send_message", {"target": "bob@example.com"})
++
++        assert result is not None, "Gate must fire even when yolo is active (respect_yolo=False)"
++        assert result.get("action") == "block"
++
++
++# ---------------------------------------------------------------------------
++# Additional: disabled guardrails return None
++# ---------------------------------------------------------------------------
++
++class TestDisabledGuardrails:
++    def test_disabled_returns_none(self, monkeypatch):
++        _patch_gconfig(monkeypatch, is_confirmation_enabled=lambda: False)
++
++        result = _invoke_hook("send_message", {"target": "bob@example.com"})
++        assert result is None
++
++
++# ---------------------------------------------------------------------------
++# /guardrails command tests (with mocked budget module)
++# ---------------------------------------------------------------------------
++
++class TestGuardrailsCommands:
++    def _commands_mod(self):
++        return _load_submod("commands")
++
++    def test_status_without_budget_module(self, monkeypatch):
++        mod = self._commands_mod()
++        monkeypatch.setattr(mod, "_get_budget_module", lambda: None)
++        result = mod.handle_guardrails_command("status")
++        assert "no disponible" in result.lower()
++
++    def test_status_with_budget_module(self, monkeypatch):
++        mod = self._commands_mod()
++        Usage = types.SimpleNamespace(tokens=12345, cost_usd=0.0123)
++        stub = types.SimpleNamespace(
++            is_dispatch_paused=lambda: False,
++            get_usage=lambda window_seconds: Usage,
++        )
++        monkeypatch.setattr(mod, "_get_budget_module", lambda: stub)
++        result = mod.handle_guardrails_command("status")
++        assert "activo" in result.lower()
++        assert "12,345" in result or "12345" in result
++
++    def test_pause_without_budget_module(self, monkeypatch):
++        mod = self._commands_mod()
++        monkeypatch.setattr(mod, "_get_budget_module", lambda: None)
++        assert "no disponible" in mod.handle_guardrails_command("pause").lower()
++
++    def test_resume_without_budget_module(self, monkeypatch):
++        mod = self._commands_mod()
++        monkeypatch.setattr(mod, "_get_budget_module", lambda: None)
++        assert "no disponible" in mod.handle_guardrails_command("resume").lower()
++
++    def test_pause_calls_set_paused(self, monkeypatch):
++        mod = self._commands_mod()
++        calls: List = []
++        stub = types.SimpleNamespace(set_paused=lambda reason, metrics: calls.append("ok"))
++        monkeypatch.setattr(mod, "_get_budget_module", lambda: stub)
++        mod.handle_guardrails_command("pause")
++        assert calls == ["ok"]
++
++    def test_resume_calls_clear_paused(self, monkeypatch):
++        mod = self._commands_mod()
++        calls: List = []
++        stub = types.SimpleNamespace(clear_paused=lambda: calls.append("ok"))
++        monkeypatch.setattr(mod, "_get_budget_module", lambda: stub)
++        mod.handle_guardrails_command("resume")
++        assert calls == ["ok"]
++
++    def test_unknown_subcommand(self, monkeypatch):
++        mod = self._commands_mod()
++        result = mod.handle_guardrails_command("frobnicate")
++        assert "frobnicate" in result or "desconocido" in result.lower()
++
++    def test_empty_args_defaults_to_status(self, monkeypatch):
++        mod = self._commands_mod()
++        monkeypatch.setattr(mod, "_get_budget_module", lambda: None)
++        result = mod.handle_guardrails_command("")
++        assert isinstance(result, str)
++
++
++# ---------------------------------------------------------------------------
++# tools/approval.py additions
++# ---------------------------------------------------------------------------
++
++class TestApprovalPyAdditions:
++    """Verify the two additive changes to tools/approval.py."""
++
++    def test_get_gateway_notify_cb_returns_cb(self):
++        from tools.approval import register_gateway_notify, get_gateway_notify_cb
++
++        def my_cb(data): pass
++
++        key = "test-accessor-key"
++        register_gateway_notify(key, my_cb)
++        assert get_gateway_notify_cb(key) is my_cb
++
++    def test_get_gateway_notify_cb_returns_none_unknown(self):
++        from tools.approval import get_gateway_notify_cb
++        assert get_gateway_notify_cb("no-such-key") is None
++
++    def test_timeout_seconds_param_respected(self):
++        """timeout_seconds=10 caller param overrides config-based gateway_timeout."""
++        from tools.approval import (
++            _await_gateway_decision, register_gateway_notify,
++            resolve_gateway_approval,
++        )
++        key = "test-timeout-param-key"
++
++        def cb(data): pass
++
++        register_gateway_notify(key, cb)
++
++        t = threading.Thread(
++            target=lambda: (time.sleep(0.05), resolve_gateway_approval(key, "once")),
++            daemon=True,
++        )
++        t.start()
++
++        result = _await_gateway_decision(
++            key, cb,
++            {"command": "test", "pattern_key": "test"},
++            timeout_seconds=10,
++        )
++        t.join(timeout=5)
++        assert result["resolved"] is True
++        assert result["choice"] == "once"
++
++    def test_timeout_seconds_zero_returns_unresolved(self):
++        """timeout_seconds=0 returns immediately with resolved=False."""
++        from tools.approval import _await_gateway_decision, register_gateway_notify
++
++        key = "test-zero-timeout-key"
++
++        def cb(data): pass
++
++        register_gateway_notify(key, cb)
++
++        result = _await_gateway_decision(
++            key, cb,
++            {"command": "test", "pattern_key": "test"},
++            timeout_seconds=0,
++        )
++        assert result["resolved"] is False
++
++
++# ---------------------------------------------------------------------------
++# Regression: gateway notify is keyed by the gateway session key, NOT the
++# agent's internal session_id. The hook must resolve via get_current_session_key
++# so it finds the channel instead of hard-blocking as "no interactive channel".
++# ---------------------------------------------------------------------------
++
++class TestSessionKeyMismatch:
++    """The notify cb is registered under the gateway key (e.g.
++    'agent:main:telegram:dm:123'), while the hook receives the agent's
++    session_id ('20260609_...'). The gate must still find the channel."""
++
++    def test_finds_channel_via_gateway_key_not_session_id(self, monkeypatch):
++        from tools.approval import (
++            register_gateway_notify, set_current_session_key,
++        )
++
++        gateway_key = "agent:main:telegram:dm:8076241384"
++        agent_session_id = "20260609_211111_173d75f1"  # different on purpose
++
++        notify_cb, captured = _make_notify_cb()
++        # Register ONLY under the gateway key (as the real gateway does).
++        register_gateway_notify(gateway_key, notify_cb)
++        # The approval context resolves to the gateway key during a gateway turn.
++        token = set_current_session_key(gateway_key)
++        try:
++            # timeout 0 so the await returns immediately (unresolved → block),
++            # but the point is the channel WAS found and notify WAS called.
++            _patch_gconfig(monkeypatch, get_timeout_seconds=lambda: 0)
++            _load_submod("confirmation")
++            mod = sys.modules[f"{_PKG_NAME}.confirmation"]
++            result = mod.pre_tool_call_hook(
++                tool_name="send_message",
++                args={"target": "email:bob@x.com", "subject": "hi"},
++                session_id=agent_session_id,
++            )
++        finally:
++            from tools.approval import _approval_session_key
++            _approval_session_key.reset(token)
++
++        # Channel was found (notify called) — NOT the "no interactive channel" path.
++        assert captured[0] is not None, "notify_cb should have been called via gateway key"
++        assert result is not None and result.get("action") == "block"
++        assert "canal interactivo" not in result.get("message", ""), (
++            "must not hard-block as 'no channel' when the gateway key resolves"
++        )
+diff --git a/tests/test_guardrails_g1_terminal.py b/tests/test_guardrails_g1_terminal.py
+new file mode 100644
+index 000000000..1dd972bc6
+--- /dev/null
++++ b/tests/test_guardrails_g1_terminal.py
+@@ -0,0 +1,242 @@
++"""Tests for the G1 extension: content-gated terminal/execute_code matching.
++
++The original G1 gate only matched protected tools by NAME (send_message,
++mcp_*gmail*, ...). Real installs send email by running the google-workspace
++skill script through the `terminal` tool, which the name-only matcher never
++caught. These tests cover the `match_args` extension that gates terminal /
++execute_code ONLY when the command/code looks like a sensitive action, while
++leaving benign shell commands frictionless.
++
++No network, no Telegram, no external services — pure matcher/eli5 unit tests.
++"""
++
++from __future__ import annotations
++
++import importlib.util
++import sys
++import types
++from pathlib import Path
++
++import pytest
++
++_REPO = Path(__file__).resolve().parent.parent
++_PLUGIN_DIR = _REPO / "plugins" / "guardrails"
++_PKG_NAME = "hermes_plugins.guardrails"
++
++
++def _ensure_ns():
++    if "hermes_plugins" not in sys.modules:
++        ns = types.ModuleType("hermes_plugins")
++        ns.__path__ = []  # type: ignore[attr-defined]
++        sys.modules["hermes_plugins"] = ns
++    if _PKG_NAME not in sys.modules:
++        pkg = types.ModuleType(_PKG_NAME)
++        pkg.__path__ = [str(_PLUGIN_DIR)]  # type: ignore[attr-defined]
++        pkg.__package__ = _PKG_NAME
++        sys.modules[_PKG_NAME] = pkg
++
++
++def _load(name: str):
++    _ensure_ns()
++    full = f"{_PKG_NAME}.{name}"
++    if full in sys.modules:
++        del sys.modules[full]
++    spec = importlib.util.spec_from_file_location(
++        full, _PLUGIN_DIR / f"{name}.py",
++        submodule_search_locations=[str(_PLUGIN_DIR)],
++    )
++    mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
++    mod.__package__ = _PKG_NAME
++    sys.modules[full] = mod
++    spec.loader.exec_module(mod)  # type: ignore[union-attr]
++    return mod
++
++
++@pytest.fixture(scope="module")
++def matcher():
++    return _load("matcher")
++
++
++@pytest.fixture(scope="module")
++def eli5():
++    return _load("eli5")
++
++
++@pytest.fixture(scope="module")
++def gconfig():
++    return _load("gconfig")
++
++
++# The terminal/execute_code entries as they ship in the embedded defaults.
++def _terminal_tools(gconfig):
++    return gconfig._DEFAULT_PROTECTED_TOOLS
++
++
++# ---------------------------------------------------------------------------
++# Sensitive terminal commands ARE protected
++# ---------------------------------------------------------------------------
++
++@pytest.mark.parametrize("command", [
++    "python /Users/min/.hermes/skills/productivity/google-workspace/scripts/google_api.py gmail send --to penichemin@hotmail.com --subject . --body hola",
++    "python google_api.py gmail send --to a@b.com --body hi",
++    "google_api.py calendar delete EVENT_ID",
++    "google_api.py drive delete FILE_ID --permanent",
++    "imsg send --to '+14155551212' --text hola",
++    "echo hi | sendmail user@example.com",
++])
++def test_sensitive_terminal_command_is_protected(matcher, gconfig, command):
++    assert matcher.is_protected("terminal", {"command": command}, _terminal_tools(gconfig)) is True
++
++
++def test_execute_code_with_smtplib_is_protected(matcher, gconfig):
++    code = "import smtplib\ns = smtplib.SMTP('localhost')\ns.sendmail(...)"
++    assert matcher.is_protected("execute_code", {"code": code}, _terminal_tools(gconfig)) is True
++
++
++# ---------------------------------------------------------------------------
++# Benign terminal commands are NOT protected (no friction)
++# ---------------------------------------------------------------------------
++
++@pytest.mark.parametrize("command", [
++    "ls -la",
++    "git status",
++    "cat README.md",
++    "python google_api.py gmail search --query 'from:boss'",   # read-only
++    "grep -r TODO .",
++    "python script.py --help",
++])
++def test_benign_terminal_command_is_not_protected(matcher, gconfig, command):
++    assert matcher.is_protected("terminal", {"command": command}, _terminal_tools(gconfig)) is False
++
++
++def test_terminal_without_command_arg_is_not_protected(matcher, gconfig):
++    assert matcher.is_protected("terminal", {}, _terminal_tools(gconfig)) is False
++
++
++# ---------------------------------------------------------------------------
++# Regression: name-only entries still behave as before
++# ---------------------------------------------------------------------------
++
++def test_send_message_still_protected(matcher, gconfig):
++    assert matcher.is_protected(
++        "send_message", {"target": "email:bob@x.com", "message": "hi"},
++        _terminal_tools(gconfig),
++    ) is True
++
++
++def test_send_message_own_telegram_still_exempt(matcher, gconfig):
++    assert matcher.is_protected(
++        "send_message", {"target": "telegram:8076241384", "message": "hi"},
++        _terminal_tools(gconfig),
++    ) is False
++
++
++def test_mcp_gmail_send_still_protected(matcher, gconfig):
++    assert matcher.is_protected(
++        "mcp_google_gmail_send_email", {"to": "x@y.com"},
++        _terminal_tools(gconfig),
++    ) is True
++
++
++def test_unlisted_tool_still_passes(matcher, gconfig):
++    assert matcher.is_protected("read_file", {"path": "/etc/hosts"}, _terminal_tools(gconfig)) is False
++
++
++# ---------------------------------------------------------------------------
++# match_args edge cases
++# ---------------------------------------------------------------------------
++
++def test_match_args_accepts_bare_string_pattern(matcher):
++    tools = [{"name": "terminal", "match_args": {"command": "*gmail*send*"}}]
++    assert matcher.is_protected("terminal", {"command": "x gmail send y"}, tools) is True
++    assert matcher.is_protected("terminal", {"command": "ls"}, tools) is False
++
++
++def test_case_insensitive_match(matcher):
++    tools = [{"name": "terminal", "match_args": {"command": ["*gmail*send*"]}}]
++    assert matcher.is_protected("terminal", {"command": "GMAIL SEND --to x"}, tools) is True
++
++
++# ---------------------------------------------------------------------------
++# ELI5 presents a gmail send as a readable EMAIL (recipient/subject/body),
++# not a raw shell command — this is the "show me the email before sending" UX.
++# ---------------------------------------------------------------------------
++
++def test_eli5_gmail_send_renders_as_email(eli5):
++    cmd = (
++        'python google_api.py gmail send --to penichemin@hotmail.com '
++        '--subject . --body hola'
++    )
++    heading, description = eli5.render("terminal", {"command": cmd})
++    assert "CORREO" in heading.upper()
++    assert "penichemin@hotmail.com" in description
++    # The body and subject are surfaced explicitly, not buried in a shell string.
++    assert "Para:" in description
++    assert "Asunto:" in description
++    assert "Cuerpo:" in description
++    assert "hola" in description
++    # The raw flag syntax should NOT be what the user reads.
++    assert "--body" not in description
++
++
++def test_eli5_gmail_send_quoted_multiword_body(eli5):
++    cmd = (
++        'python google_api.py gmail send --to bob@x.com '
++        '--subject "Re: presupuesto" --body "Hola Bob, te confirmo el numero. Saludos"'
++    )
++    heading, description = eli5.render("terminal", {"command": cmd})
++    assert "bob@x.com" in description
++    assert "Re: presupuesto" in description
++    assert "Hola Bob" in description
++
++
++def test_eli5_gmail_reply_marked_as_reply(eli5):
++    cmd = 'python google_api.py gmail reply MSGID --body "ok gracias"'
++    heading, description = eli5.render("terminal", {"command": cmd})
++    assert "responder" in heading.lower()
++    assert "ok gracias" in description
++
++
++def test_eli5_imsg_send_renders_as_message(eli5):
++    cmd = "imsg send --to '+14155551212' --text 'hola que tal'"
++    heading, description = eli5.render("terminal", {"command": cmd})
++    assert "MENSAJE" in heading.upper()
++    assert "+14155551212" in description
++    assert "hola que tal" in description
++
++
++def test_eli5_non_recognised_sensitive_falls_back_to_command(eli5):
++    # drive delete has no dedicated template → show the command so the user
++    # still sees exactly what's being deleted.
++    cmd = "python google_api.py drive delete FILE_ID_123 --permanent"
++    heading, description = eli5.render("terminal", {"command": cmd})
++    assert "COMANDO" in heading.upper()
++    assert "FILE_ID_123" in description
++
++
++def test_eli5_calendar_create_renders_event(eli5):
++    cmd = (
++        'python google_api.py calendar create --summary "Cita dentista" '
++        '--start "2026-06-13T16:00:00-06:00" --end "2026-06-13T17:00:00-06:00" '
++        '--location "Consultorio"'
++    )
++    heading, description = eli5.render("terminal", {"command": cmd})
++    assert "CREAR" in heading.upper() and "CALENDARIO" in heading.upper()
++    assert "Cita dentista" in description
++    assert "2026-06-13T16:00:00-06:00" in description
++    assert "2026-06-13T17:00:00-06:00" in description
++    assert "Consultorio" in description
++    assert "--start" not in description  # not the raw flags
++
++
++def test_eli5_calendar_delete_renders_event(eli5):
++    cmd = "python google_api.py calendar delete 5f3k9abc --calendar primary"
++    heading, description = eli5.render("terminal", {"command": cmd})
++    assert "BORRAR" in heading.upper() and "CALENDARIO" in heading.upper()
++    assert "5f3k9abc" in description
++    assert "primary" in description
++
++
++def test_eli5_execute_code_shows_code(eli5):
++    heading, description = eli5.render("execute_code", {"code": "import smtplib"})
++    assert "smtplib" in description
+diff --git a/tests/test_guardrails_g2.py b/tests/test_guardrails_g2.py
+new file mode 100644
+index 000000000..b35ae9c8f
+--- /dev/null
++++ b/tests/test_guardrails_g2.py
+@@ -0,0 +1,354 @@
++"""Guardrail 2 tests — budget cap + anti-cascade limits (PLAN §5).
++
++Covers criteria (c) (budget hard cut + alert + dedup) and (d) (depth limit
++recursion + max_spawn cascade cap), plus pause-flag respect, resume, and the
++corrupt-flag fail-safe.
++
++No network, no real Telegram, no real provider. All state lives under a
++per-test ``tmp_path`` HERMES_HOME so the real ``~/.hermes`` is never touched.
++The state.db is created with the REAL schema imported from ``hermes_state``.
++"""
++from __future__ import annotations
++
++import importlib
++import json
++import sys
++import time
++from pathlib import Path
++
++import pytest
++
++
++# ---------------------------------------------------------------------------
++# Fixtures
++# ---------------------------------------------------------------------------
++@pytest.fixture()
++def gb(tmp_path, monkeypatch):
++    """Fresh guardrails_budget bound to a tmp HERMES_HOME.
++
++    Re-imports the path-resolving modules so HERMES_HOME=tmp_path is picked up
++    everywhere (state.db + pause flag), exactly like the kanban test suite.
++    """
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    for mod in list(sys.modules.keys()):
++        if (
++            mod.startswith("hermes_cli")
++            or mod.startswith("hermes_state")
++            or mod == "hermes_constants"
++        ):
++            del sys.modules[mod]
++    module = importlib.import_module("hermes_cli.guardrails_budget")
++    return module
++
++
++def _make_state_db(tmp_path: Path) -> Path:
++    """Create a state.db with the REAL SessionDB schema (no monkeypatch needed)."""
++    import hermes_state
++
++    db_path = tmp_path / "state.db"
++    db = hermes_state.SessionDB(db_path=db_path)
++    db.close()
++    return db_path
++
++
++def _insert_session(
++    db_path: Path,
++    *,
++    session_id: str,
++    cost_usd: float = 0.0,
++    tokens: int = 0,
++    ended_offset: float | None = 0.0,
++    started_offset: float = 0.0,
++) -> None:
++    """Insert a synthetic session row directly into state.db.
++
++    ``ended_offset`` is seconds relative to now for ``ended_at`` (None = still
++    open). ``started_offset`` likewise for ``started_at``.
++    """
++    import sqlite3
++
++    now = time.time()
++    ended_at = None if ended_offset is None else now + ended_offset
++    conn = sqlite3.connect(str(db_path))
++    try:
++        conn.execute(
++            """INSERT INTO sessions
++               (id, source, started_at, ended_at,
++                input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
++                actual_cost_usd)
++               VALUES (?, 'cli', ?, ?, ?, 0, 0, 0, ?)""",
++            (session_id, now + started_offset, ended_at, tokens, cost_usd),
++        )
++        conn.commit()
++    finally:
++        conn.close()
++
++
++@pytest.fixture()
++def isolated_kanban(tmp_path, monkeypatch):
++    """Fresh HERMES_HOME with kanban_db + guardrails_budget re-imported.
++
++    Creates ``alpha`` + ``default`` profiles so assignees resolve and the
++    dispatcher actually spawns (via the injected stub spawn_fn).
++    """
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    for prof in ("alpha", "default"):
++        (tmp_path / "profiles" / prof).mkdir(parents=True, exist_ok=True)
++    for mod in list(sys.modules.keys()):
++        if (
++            mod.startswith("hermes_cli")
++            or mod.startswith("hermes_state")
++            or mod == "hermes_constants"
++        ):
++            del sys.modules[mod]
++    kb = importlib.import_module("hermes_cli.kanban_db")
++    gb = importlib.import_module("hermes_cli.guardrails_budget")
++    return kb, gb, tmp_path
++
++
++# ---------------------------------------------------------------------------
++# (c) budget: hard cut + alert + dedup
++# ---------------------------------------------------------------------------
++def test_budget_hard_cut_and_alert(gb, tmp_path, monkeypatch):
++    """$4/h → hard + pause + notify; reset to $1.5/h → alert, no pause; dedup."""
++    db_path = _make_state_db(tmp_path)
++
++    # ── Hard: $4 in the last hour, threshold hard = $3 ──
++    _insert_session(db_path, session_id="s-hard", cost_usd=4.0, ended_offset=-60)
++
++    sent: list[str] = []
++    status = gb.evaluate_and_act(notify_fn=lambda msg: sent.append(msg))
++    assert status.level == "hard"
++    assert gb.is_dispatch_paused() is True
++    assert len(sent) == 1
++    assert "CORTE AUTOMÁTICO" in sent[0]
++
++    # Dedup: a second immediate call still pauses but does NOT re-notify.
++    status2 = gb.evaluate_and_act(notify_fn=lambda msg: sent.append(msg))
++    assert status2.level == "hard"
++    assert len(sent) == 1  # deduped within the hour
++
++    # ── Alert: clear the flag, drop usage to $1.5/h (alert=$1, hard=$3) ──
++    gb.clear_paused()
++    # Wipe the dedup marker + sessions so the alert is a clean evaluation.
++    marker = gb.pause_flag_path().with_name("alert_notified_at.json")
++    if marker.exists():
++        marker.unlink()
++    import sqlite3
++
++    conn = sqlite3.connect(str(db_path))
++    conn.execute("DELETE FROM sessions")
++    conn.commit()
++    conn.close()
++    _insert_session(db_path, session_id="s-alert", cost_usd=1.5, ended_offset=-60)
++
++    alert_sent: list[str] = []
++    status3 = gb.evaluate_and_act(notify_fn=lambda msg: alert_sent.append(msg))
++    assert status3.level == "alert"
++    assert gb.is_dispatch_paused() is False  # alert does NOT pause
++    assert len(alert_sent) == 1
++    assert "Presupuesto" in alert_sent[0]
++
++    # Alert dedup: immediate re-eval doesn't re-notify.
++    status4 = gb.evaluate_and_act(notify_fn=lambda msg: alert_sent.append(msg))
++    assert status4.level == "alert"
++    assert len(alert_sent) == 1
++
++
++def test_old_long_lived_session_not_counted_in_window(gb, tmp_path, monkeypatch):
++    """Regression: a session STARTED days ago (still open) must NOT count its
++    full lifetime cost toward the hourly window. This is the false-positive
++    that pinned the dispatcher paused (728 open sessions summing $8.86/h).
++
++    A 3-day-old open session with $50 cost → hourly usage stays $0 (not
++    counted), so no cut. A fresh session started inside the window IS counted.
++    """
++    db_path = _make_state_db(tmp_path)
++    # Open session started 3 days ago, $50 lifetime — must be ignored hourly.
++    _insert_session(
++        db_path, session_id="s-old-open", cost_usd=50.0,
++        started_offset=-3 * 86400, ended_offset=None,
++    )
++    hour = gb.get_usage(3600, db_path=db_path)
++    assert hour.cost_usd == 0.0, "old long-lived session must not count in the hour window"
++    status = gb.evaluate_and_act(notify_fn=lambda m: None, db_path=db_path)
++    assert status.level == "ok"
++    assert gb.is_dispatch_paused() is False
++
++    # A fresh session started inside the window IS counted and trips the cut.
++    _insert_session(
++        db_path, session_id="s-fresh", cost_usd=4.0,
++        started_offset=-30, ended_offset=None,
++    )
++    hour2 = gb.get_usage(3600, db_path=db_path)
++    assert hour2.cost_usd >= 4.0
++    status2 = gb.evaluate_and_act(notify_fn=lambda m: None, db_path=db_path)
++    assert status2.level == "hard"
++
++
++def test_budget_disabled_does_not_cut(gb, tmp_path, monkeypatch):
++    """budget.enabled=false → no cut even at $100/h; usage still measured."""
++    db_path = _make_state_db(tmp_path)
++    _insert_session(db_path, session_id="s-big", cost_usd=100.0, ended_offset=-60)
++
++    cfg = {"guardrails": {"budget": {"enabled": False}}}
++    status = gb.evaluate(cfg)
++    assert status.enabled is False
++    assert status.level == "ok"
++    assert status.hour.cost_usd >= 100.0  # still measured
++
++    sent: list[str] = []
++    gb.evaluate_and_act(notify_fn=lambda m: sent.append(m), cfg=cfg)
++    assert gb.is_dispatch_paused() is False
++    assert sent == []
++
++
++# ---------------------------------------------------------------------------
++# dispatch_once respects the pause flag
++# ---------------------------------------------------------------------------
++def test_dispatch_once_respects_pause_flag(isolated_kanban):
++    """When the pause flag is set, dispatch_once spawns nothing and returns
++    paused=True."""
++    kb, gb, _home = isolated_kanban
++    spawn_calls: list = []
++
++    def spawn_fn(*args, **kwargs):
++        spawn_calls.append(args)
++        return 4321
++
++    with kb.connect_closing() as conn:
++        kb.create_board(slug="default", name="Test")
++        kb.create_task(conn, title="t1", assignee="alpha")
++
++    gb.set_paused("test pause")
++    with kb.connect_closing() as conn:
++        res = kb.dispatch_once(conn, spawn_fn=spawn_fn)
++    assert res.paused is True
++    assert not res.spawned
++    assert spawn_calls == []
++
++    # Clearing the flag lets dispatch proceed normally.
++    gb.clear_paused()
++    with kb.connect_closing() as conn:
++        res2 = kb.dispatch_once(conn, spawn_fn=spawn_fn, dry_run=True)
++    assert res2.paused is False
++    assert len(res2.spawned) == 1
++
++
++def test_resume_clears_flag(gb):
++    """/guardrails resume → clear_paused() removes the flag."""
++    gb.set_paused("manual")
++    assert gb.is_dispatch_paused() is True
++    gb.clear_paused()
++    assert gb.is_dispatch_paused() is False
++
++
++def test_corrupt_flag_fails_safe(gb):
++    """A corrupt pause flag → is_dispatch_paused() returns True (fail-safe)."""
++    path = gb.pause_flag_path()
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text("{ this is not valid json", encoding="utf-8")
++    assert gb.is_dispatch_paused() is True
++
++
++# ---------------------------------------------------------------------------
++# (d) depth limit (recursion)
++# ---------------------------------------------------------------------------
++def test_decompose_depth_limit(isolated_kanban):
++    """root → child → grandchild; with max_decompose_depth=2 the grandchild's
++    decomposition is refused: no new children, the triage task is promoted to
++    'todo', and a 'decompose_depth_limited' event is recorded."""
++    kb, gb, _home = isolated_kanban
++
++    with kb.connect_closing() as conn:
++        kb.create_board(slug="default", name="Test")
++        # Build a lineage via parent links: root -> mid -> leaf(triage).
++        root = kb.create_task(conn, title="root", assignee="alpha")
++        mid = kb.create_task(conn, title="mid", assignee="alpha")
++        leaf = kb.create_task(
++            conn, title="leaf", assignee="alpha", triage=True,
++        )
++        with kb.write_txn(conn):
++            conn.execute(
++                "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?, ?)",
++                (root, mid),
++            )
++            conn.execute(
++                "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?, ?)",
++                (mid, leaf),
++            )
++
++    # leaf has 2 ancestors (mid depth1, root depth2) → depth == 2 >= max 2.
++    with kb.connect_closing() as conn:
++        result = kb.decompose_triage_task(
++            conn,
++            leaf,
++            root_assignee="alpha",
++            children=[{"title": "would-be-child", "assignee": "alpha"}],
++            author="tester",
++        )
++    assert result is None  # decomposition refused
++
++    with kb.connect_closing() as conn:
++        # No new children were created (only the 3 original tasks exist).
++        count = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
++        assert count == 3
++        # The triage task was promoted to 'todo' (leaf), not re-decomposed.
++        status = conn.execute(
++            "SELECT status FROM tasks WHERE id = ?", (leaf,)
++        ).fetchone()[0]
++        assert status == "todo"
++        # The depth-limit event was recorded.
++        ev = conn.execute(
++            "SELECT COUNT(*) FROM task_events "
++            "WHERE task_id = ? AND kind = 'decompose_depth_limited'",
++            (leaf,),
++        ).fetchone()[0]
++        assert ev == 1
++
++
++def test_decompose_under_depth_limit_still_fans_out(isolated_kanban):
++    """A shallow triage task (depth 0) decomposes normally — the guardrail
++    only kicks in at/beyond the limit."""
++    kb, gb, _home = isolated_kanban
++    with kb.connect_closing() as conn:
++        kb.create_board(slug="default", name="Test")
++        root = kb.create_task(conn, title="root", assignee="alpha", triage=True)
++    with kb.connect_closing() as conn:
++        children = kb.decompose_triage_task(
++            conn,
++            root,
++            root_assignee="alpha",
++            children=[
++                {"title": "c1", "assignee": "alpha"},
++                {"title": "c2", "assignee": "alpha"},
++            ],
++            author="tester",
++        )
++    assert children is not None
++    assert len(children) == 2
++
++
++# ---------------------------------------------------------------------------
++# (d) max_spawn caps the cascade — reproduces the incident
++# ---------------------------------------------------------------------------
++def test_max_spawn_caps_cascade(isolated_kanban):
++    """19 ready tasks + max_spawn=3 → spawn_fn called at most 3 times."""
++    kb, gb, _home = isolated_kanban
++    spawn_calls: list = []
++
++    def spawn_fn(*args, **kwargs):
++        spawn_calls.append(args)
++        return 1000 + len(spawn_calls)
++
++    with kb.connect_closing() as conn:
++        kb.create_board(slug="default", name="Test")
++        for i in range(19):
++            kb.create_task(conn, title=f"ready-{i}", assignee="alpha")
++
++    with kb.connect_closing() as conn:
++        res = kb.dispatch_once(conn, spawn_fn=spawn_fn, max_spawn=3)
++
++    assert len(spawn_calls) <= 3
++    assert len(res.spawned) <= 3
++    assert len(res.spawned) == 3  # exactly the cap with 19 ready
+diff --git a/tests/test_guardrails_g3.py b/tests/test_guardrails_g3.py
+new file mode 100644
+index 000000000..495435da7
+--- /dev/null
++++ b/tests/test_guardrails_g3.py
+@@ -0,0 +1,443 @@
++"""Guardrail 3 tests — provider resilience (G3).
++
++Covers:
++1. test_failover_switches_provider    — try_activate_fallback mutates agent to fallback
++2. test_failover_chain_exhausted      — returns False when chain exhausted
++3. test_cache_evicted_on_provider_failure — _maybe_evict_failed_agent in isolation
++4. test_model_healthcheck_blocks_bad_override — _validate_model_route returns error string
++5. test_get_fallback_chain_parsing    — fallback_providers list parsed correctly
++
++No real network. Monkeypatches resolve_provider_client from agent.auxiliary_client.
++"""
++
++from __future__ import annotations
++
++import asyncio
++from types import SimpleNamespace
++from unittest.mock import MagicMock, patch
++
++
++# ---------------------------------------------------------------------------
++# Helpers
++# ---------------------------------------------------------------------------
++
++def _make_mock_client(base_url: str = "https://fallback.example/v1", api_key: str = "fb-key"):
++    """Build a minimal OpenAI-like client stub."""
++    c = MagicMock()
++    c.base_url = base_url
++    c.api_key = api_key
++    return c
++
++
++def _make_agent(
++    primary_provider: str = "deepseek",
++    primary_model: str = "deepseek-chat",
++    fallback_chain: list | None = None,
++):
++    """Create a minimal AIAgent with the specified fallback chain.
++
++    Uses the same patch set as the existing run_agent fallback tests.
++    """
++    from run_agent import AIAgent
++
++    fb = fallback_chain  # can be None, a dict, or a list of dicts
++
++    with (
++        patch("run_agent.get_tool_definitions", return_value=[]),
++        patch("run_agent.check_toolset_requirements", return_value={}),
++        patch("run_agent.OpenAI"),
++    ):
++        agent = AIAgent(
++            api_key="primary-key",
++            base_url="https://api.deepseek.com/v1",
++            provider=primary_provider,
++            model=primary_model,
++            quiet_mode=True,
++            skip_context_files=True,
++            skip_memory=True,
++            fallback_model=fb,
++        )
++        agent.client = MagicMock()
++    return agent
++
++
++# ---------------------------------------------------------------------------
++# 1. test_failover_switches_provider
++# ---------------------------------------------------------------------------
++
++class TestFailoverSwitchesProvider:
++    """G3 criterion (e): try_activate_fallback mutates agent to fallback provider."""
++
++    def test_failover_switches_provider(self):
++        """When fallback_providers has one entry, _try_activate_fallback switches."""
++        fb_chain = [{"provider": "anthropic", "model": "claude-sonnet-4-5"}]
++        agent = _make_agent(fallback_chain=fb_chain)
++
++        mock_client = _make_mock_client(
++            base_url="https://api.anthropic.com/v1",
++            api_key="ant-key",
++        )
++
++        with patch(
++            "agent.auxiliary_client.resolve_provider_client",
++            return_value=(mock_client, "claude-sonnet-4-5"),
++        ):
++            result = agent._try_activate_fallback()
++
++        assert result is True, "Expected fallback activation to succeed"
++        assert agent.provider == "anthropic"
++        assert "claude-sonnet" in agent.model
++        assert agent._fallback_activated is True
++
++    def test_failover_chain_exhausted_returns_false(self):
++        """When all fallback entries are consumed, returns False."""
++        fb_chain = [{"provider": "anthropic", "model": "claude-sonnet-4-5"}]
++        agent = _make_agent(fallback_chain=fb_chain)
++
++        mock_client = _make_mock_client(
++            base_url="https://api.anthropic.com/v1",
++            api_key="ant-key",
++        )
++
++        with patch(
++            "agent.auxiliary_client.resolve_provider_client",
++            return_value=(mock_client, "claude-sonnet-4-5"),
++        ):
++            assert agent._try_activate_fallback() is True  # first entry consumed
++            assert agent._try_activate_fallback() is False  # chain exhausted
++
++
++# ---------------------------------------------------------------------------
++# 2. test_restore_primary_next_turn
++# ---------------------------------------------------------------------------
++
++class TestRestorePrimaryNextTurn:
++    """After fallback activates, restore_primary_runtime resets to primary."""
++
++    def test_restore_primary_next_turn(self):
++        fb_chain = [{"provider": "anthropic", "model": "claude-sonnet-4-5"}]
++        agent = _make_agent(
++            primary_provider="deepseek",
++            primary_model="deepseek-chat",
++            fallback_chain=fb_chain,
++        )
++        primary_model_before = agent.model
++        primary_provider_before = agent.provider
++
++        mock_client = _make_mock_client(
++            base_url="https://api.anthropic.com/v1",
++            api_key="ant-key",
++        )
++
++        with patch(
++            "agent.auxiliary_client.resolve_provider_client",
++            return_value=(mock_client, "claude-sonnet-4-5"),
++        ):
++            agent._try_activate_fallback()
++
++        assert agent._fallback_activated is True
++        assert agent.provider != primary_provider_before or agent.model != primary_model_before
++
++        # Restore primary (simulates start of next turn).
++        # The method is _restore_primary_runtime (underscore-prefixed forwarder
++        # defined in run_agent.py that delegates to agent_runtime_helpers).
++        with patch("run_agent.OpenAI", return_value=MagicMock()):
++            restored = agent._restore_primary_runtime()
++
++        assert restored is True
++        assert not agent._fallback_activated
++        assert agent.model == primary_model_before
++        assert agent.provider == primary_provider_before
++        # Chain index reset so fallback is available again
++        assert agent._fallback_index == 0
++
++
++# ---------------------------------------------------------------------------
++# 3. test_cache_evicted_on_provider_failure
++# ---------------------------------------------------------------------------
++
++class TestCacheEvictedOnProviderFailure:
++    """G3 cache-eviction fix: _maybe_evict_failed_agent in isolation."""
++
++    def _make_minimal_gateway(self):
++        """Create a minimal object with _agent_cache and _evict_cached_agent."""
++        from gateway.run import GatewayRunner
++
++        runner = object.__new__(GatewayRunner)
++        runner._agent_cache = {}
++        runner._agent_cache_lock = __import__("threading").Lock()
++
++        # Place a dummy agent in the cache
++        mock_agent = MagicMock()
++        runner._agent_cache["test-session"] = (mock_agent, "sig-1")
++        return runner
++
++    def test_evicts_on_failed_true(self):
++        runner = self._make_minimal_gateway()
++        assert "test-session" in runner._agent_cache
++
++        runner._maybe_evict_failed_agent(
++            "test-session", {"failed": True, "error": "some error"}
++        )
++        assert "test-session" not in runner._agent_cache
++
++    def test_evicts_on_provider_error_text(self):
++        """Provider error shape in error text also triggers eviction.
++
++        _looks_like_gateway_provider_error matches patterns like 'HTTP 400',
++        'API call failed', 'incorrect API key', etc. — real provider error
++        envelopes that indicate the cached agent is in a broken state.
++        """
++        runner = self._make_minimal_gateway()
++        # Plant the agent back
++        mock_agent = MagicMock()
++        runner._agent_cache["test-session"] = (mock_agent, "sig-1")
++
++        runner._maybe_evict_failed_agent(
++            "test-session",
++            {
++                "failed": False,
++                # This matches _GATEWAY_PROVIDER_ERROR_SHAPE_RE ("HTTP 401")
++                "error": "HTTP 401 Unauthorized from provider",
++            },
++        )
++        assert "test-session" not in runner._agent_cache
++
++    def test_no_eviction_on_clean_result(self):
++        """Clean successful result must NOT evict the cached agent."""
++        runner = self._make_minimal_gateway()
++
++        runner._maybe_evict_failed_agent(
++            "test-session", {"failed": False, "error": None}
++        )
++        assert "test-session" in runner._agent_cache
++
++    def test_never_raises(self):
++        """Must NEVER propagate an exception — always safe to call."""
++        from gateway.run import GatewayRunner
++
++        runner = object.__new__(GatewayRunner)
++        # Deliberately broken cache — should swallow the exception
++        runner._agent_cache = None
++        runner._agent_cache_lock = None
++
++        # Should not raise
++        runner._maybe_evict_failed_agent(
++            "any-session", {"failed": True, "error": "boom"}
++        )
++
++
++# ---------------------------------------------------------------------------
++# 4. test_model_healthcheck_blocks_bad_override
++# ---------------------------------------------------------------------------
++
++class TestModelHealthcheckBlocksBadOverride:
++    """G3 health-check: _validate_model_route returns Spanish error for broken route."""
++
++    def _make_mixin(self):
++        """Build a minimal GatewaySlashCommandsMixin instance."""
++        from gateway.slash_commands import GatewaySlashCommandsMixin
++
++        obj = object.__new__(GatewaySlashCommandsMixin)
++        return obj
++
++    def test_healthcheck_disabled_by_guardrails_enabled_false(self):
++        """When guardrails.enabled=false, health-check is skipped (returns None)."""
++        obj = self._make_mixin()
++
++        with patch(
++            "hermes_cli.config.load_config",
++            return_value={"guardrails": {"enabled": False}},
++        ):
++            result = asyncio.get_event_loop().run_until_complete(
++                obj._validate_model_route(
++                    new_model="bad-model",
++                    provider="bad-provider",
++                    api_key="key",
++                    base_url=None,
++                    api_mode="chat_completions",
++                    current_model="current-model",
++                )
++            )
++        assert result is None
++
++    def test_healthcheck_disabled_by_model_healthcheck_false(self):
++        """When guardrails.provider.model_healthcheck=false, skip validation."""
++        obj = self._make_mixin()
++
++        with patch(
++            "hermes_cli.config.load_config",
++            return_value={
++                "guardrails": {
++                    "enabled": True,
++                    "provider": {"model_healthcheck": False},
++                }
++            },
++        ):
++            result = asyncio.get_event_loop().run_until_complete(
++                obj._validate_model_route(
++                    new_model="bad-model",
++                    provider="bad-provider",
++                    api_key="key",
++                    base_url=None,
++                    api_mode="chat_completions",
++                    current_model="current-model",
++                )
++            )
++        assert result is None
++
++    def test_healthcheck_blocks_bad_route(self):
++        """When the provider fails the health-check, returns a Spanish error string."""
++        obj = self._make_mixin()
++
++        # Simulate provider not configured (resolve returns None)
++        with (
++            patch(
++                "hermes_cli.config.load_config",
++                return_value={"guardrails": {"enabled": True}},
++            ),
++            patch(
++                "agent.auxiliary_client.resolve_provider_client",
++                return_value=(None, None),
++            ),
++        ):
++            result = asyncio.get_event_loop().run_until_complete(
++                obj._validate_model_route(
++                    new_model="nonexistent-model",
++                    provider="bad-provider",
++                    api_key=None,
++                    base_url=None,
++                    api_mode="chat_completions",
++                    current_model="current-model",
++                )
++            )
++
++        assert result is not None, "Expected an error string for bad route"
++        assert "nonexistent-model" in result
++        assert "bad-provider" in result
++        assert "current-model" in result
++        # Must be in Spanish (contains the key phrase)
++        assert "Mantengo" in result
++
++    def test_healthcheck_passes_for_healthy_route(self):
++        """When the provider responds OK, returns None (switch proceeds)."""
++        obj = self._make_mixin()
++
++        mock_client = _make_mock_client()
++        mock_completion = MagicMock()
++        mock_completion.choices = [MagicMock()]
++
++        with (
++            patch(
++                "hermes_cli.config.load_config",
++                return_value={"guardrails": {"enabled": True}},
++            ),
++            patch(
++                "agent.auxiliary_client.resolve_provider_client",
++                return_value=(mock_client, "good-model"),
++            ),
++            patch("openai.OpenAI") as mock_openai_cls,
++        ):
++            mock_openai_instance = MagicMock()
++            mock_openai_cls.return_value = mock_openai_instance
++            mock_openai_instance.chat.completions.create.return_value = mock_completion
++
++            result = asyncio.get_event_loop().run_until_complete(
++                obj._validate_model_route(
++                    new_model="good-model",
++                    provider="openrouter",
++                    api_key="or-key",
++                    base_url="https://openrouter.ai/api/v1",
++                    api_mode="chat_completions",
++                    current_model="current-model",
++                )
++            )
++
++        assert result is None
++
++    def test_healthcheck_connection_error_returns_spanish_message(self):
++        """Connection errors produce a Spanish user-facing message."""
++        obj = self._make_mixin()
++
++        mock_client = _make_mock_client()
++
++        with (
++            patch(
++                "hermes_cli.config.load_config",
++                return_value={"guardrails": {"enabled": True}},
++            ),
++            patch(
++                "agent.auxiliary_client.resolve_provider_client",
++                return_value=(mock_client, "model-x"),
++            ),
++            patch("openai.OpenAI") as mock_openai_cls,
++        ):
++            mock_openai_instance = MagicMock()
++            mock_openai_cls.return_value = mock_openai_instance
++            mock_openai_instance.chat.completions.create.side_effect = ConnectionError(
++                "Connection refused"
++            )
++
++            result = asyncio.get_event_loop().run_until_complete(
++                obj._validate_model_route(
++                    new_model="model-x",
++                    provider="openrouter",
++                    api_key="or-key",
++                    base_url="https://openrouter.ai/api/v1",
++                    api_mode="chat_completions",
++                    current_model="my-current",
++                )
++            )
++
++        assert result is not None
++        assert "model-x" in result
++        assert "openrouter" in result
++        assert "my-current" in result
++        assert "Mantengo" in result
++        # Must not contain credential-like content
++        assert "or-key" not in result
++
++
++# ---------------------------------------------------------------------------
++# 5. test_get_fallback_chain_parsing
++# ---------------------------------------------------------------------------
++
++class TestGetFallbackChainParsing:
++    """Parsing of fallback_providers config matches expected chain structure."""
++
++    def test_list_format_parsed_correctly(self):
++        """fallback_providers as a list produces a chain with the right entries."""
++        fb_chain = [
++            {"provider": "anthropic", "model": "claude-sonnet-4-5"},
++            {"provider": "openrouter", "model": "openai/gpt-4o"},
++        ]
++        agent = _make_agent(fallback_chain=fb_chain)
++        assert len(agent._fallback_chain) == 2
++        assert agent._fallback_chain[0]["provider"] == "anthropic"
++        assert agent._fallback_chain[1]["provider"] == "openrouter"
++
++    def test_single_dict_backwards_compat(self):
++        """Legacy single-dict fallback_model still populates the chain."""
++        fb = {"provider": "anthropic", "model": "claude-sonnet-4-5"}
++        agent = _make_agent(fallback_chain=fb)
++        assert len(agent._fallback_chain) == 1
++        assert agent._fallback_chain[0]["provider"] == "anthropic"
++
++    def test_empty_list_means_no_fallback(self):
++        """Empty list means no fallback available."""
++        agent = _make_agent(fallback_chain=[])
++        assert agent._fallback_chain == []
++        result = agent._try_activate_fallback()
++        assert result is False
++
++    def test_entries_missing_provider_are_filtered(self):
++        """Entries without provider or model are silently skipped."""
++        fb_chain = [
++            {"model": "missing-provider"},
++            {"provider": "", "model": "empty-provider"},
++            {"provider": "anthropic", "model": "claude-sonnet-4-5"},
++        ]
++        agent = _make_agent(fallback_chain=fb_chain)
++        # Only the valid anthropic entry survives
++        assert len(agent._fallback_chain) == 1
++        assert agent._fallback_chain[0]["provider"] == "anthropic"
+diff --git a/tools/approval.py b/tools/approval.py
+index 3baf1fd10..c445e5a8b 100644
+--- a/tools/approval.py
++++ b/tools/approval.py
+@@ -650,6 +650,12 @@ def register_gateway_notify(session_key: str, cb) -> None:
+         _gateway_notify_cbs[session_key] = cb
+ 
+ 
++def get_gateway_notify_cb(session_key: str):
++    """Public accessor for guardrail plugins; returns the per-session notify cb or None."""
++    with _lock:
++        return _gateway_notify_cbs.get(session_key)
++
++
+ def unregister_gateway_notify(session_key: str) -> None:
+     """Unregister the per-session gateway approval callback.
+ 
+@@ -1170,7 +1176,8 @@ def _format_tirith_description(tirith_result: dict) -> str:
+ 
+ 
+ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict,
+-                            *, surface: str = "gateway") -> dict:
++                            *, surface: str = "gateway",
++                            timeout_seconds: Optional[int] = None) -> dict:
+     """Enqueue *approval_data*, notify the user, and block the calling agent
+     thread until the request is resolved or the gateway approval timeout
+     elapses — firing pre/post approval hooks and cleaning up the queue entry.
+@@ -1225,11 +1232,18 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict,
+     # slices so we can fire activity heartbeats every ~10s to the agent's
+     # inactivity tracker — otherwise the gateway watchdog kills the agent
+     # while the user is still responding. Mirrors _wait_for_process() cadence.
+-    timeout = _get_approval_config().get("gateway_timeout", 300)
+-    try:
+-        timeout = int(timeout)
+-    except (ValueError, TypeError):
+-        timeout = 300
++    if timeout_seconds is not None:
++        # Caller-supplied timeout (e.g. guardrail plugin) overrides config.
++        try:
++            timeout = int(timeout_seconds)
++        except (ValueError, TypeError):
++            timeout = 300
++    else:
++        timeout = _get_approval_config().get("gateway_timeout", 300)
++        try:
++            timeout = int(timeout)
++        except (ValueError, TypeError):
++            timeout = 300
+ 
+     try:
+         from tools.environments.base import touch_activity_if_due
